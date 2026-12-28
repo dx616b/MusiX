@@ -35,6 +35,7 @@ export interface Download {
   peersConnected?: number
   error?: string
   live?: boolean
+  gone?: boolean
 }
 
 export type ApiErrorBody = {

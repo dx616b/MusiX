@@ -254,6 +254,21 @@ export default function DownloadsPage() {
     }
   }
 
+  const gone = rows.filter((d) => d.gone)
+
+  async function clearGone() {
+    if (gone.length === 0) return
+    const ok = await confirm({
+      title: 'Clear entries no longer in Transmission?',
+      message: `${gone.length} entr${gone.length === 1 ? 'y' : 'ies'} will be removed from this list. Nothing is deleted from disk.`,
+      confirmLabel: 'Clear',
+      danger: true,
+    })
+    if (!ok) return
+    await bulk('Cleared', gone, (d) => removeDownload(d.id, false))
+    if (gone.some((d) => d.id === selectedId)) select(null)
+  }
+
   const pausable = rows.filter((d) => d.live && bucketOf(d) === 'active' && d.status !== 'paused' && d.status !== 'preparing')
   const resumable = rows.filter((d) => d.live && d.status === 'paused')
 
@@ -277,6 +292,11 @@ export default function DownloadsPage() {
           {resumable.length > 0 && (
             <button type="button" className="btn-secondary" onClick={() => void bulk('Resumed', resumable, (d) => resumeDownload(d.id))}>
               Resume all ({resumable.length})
+            </button>
+          )}
+          {gone.length > 0 && (
+            <button type="button" className="btn-link danger" onClick={() => void clearGone()}>
+              Clear removed from Transmission ({gone.length})
             </button>
           )}
           {counts.done > 0 && (

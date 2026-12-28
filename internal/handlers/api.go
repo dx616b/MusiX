@@ -424,6 +424,8 @@ type downloadView struct {
 	PeersConnected int    `json:"peersConnected,omitempty"`
 	Error          string `json:"error,omitempty"`
 	Live           bool   `json:"live"`
+	// Gone is true when Transmission is reachable but no longer has this torrent.
+	Gone bool `json:"gone,omitempty"`
 }
 
 func (a *API) ListDownloads(c *fiber.Ctx) error {
@@ -449,8 +451,11 @@ func (a *API) ListDownloads(c *fiber.Ctx) error {
 			if t.Error != 0 {
 				v.Error = t.ErrorString
 			}
-		} else if liveOK && hash != "" && row.Status != "complete" {
-			v.Status = "missing"
+		} else if liveOK && hash != "" {
+			v.Gone = true
+			if row.Status != "complete" {
+				v.Status = "missing"
+			}
 		}
 		out = append(out, v)
 	}
