@@ -5,6 +5,7 @@ import SearchesPage from './pages/SearchesPage'
 import DownloadsPage from './pages/DownloadsPage'
 import SettingsPage from './pages/SettingsPage'
 import { PlayerProvider, usePlayer } from './player/PlayerContext'
+import { UiProvider } from './ui/UiProvider'
 
 function navClass({ isActive }: { isActive: boolean }) {
   return isActive ? 'nav-btn is-active' : 'nav-btn'
@@ -49,8 +50,10 @@ function AppShell() {
 
 export default function App() {
   return (
-    <PlayerProvider>
-      <AppShell />
-    </PlayerProvider>
+    <UiProvider>
+      <PlayerProvider>
+        <AppShell />
+      </PlayerProvider>
+    </UiProvider>
   )
 }

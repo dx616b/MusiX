@@ -1,0 +1,24 @@
+name: Docker test
+
+# Test images from feature branches. Never touches edge or latest.
+# Pushing to perf/** or test/** builds dx616b/musix:test-<branch> and test-sha-<short>.
+on:
+  push:
+    branches:
+      - 'perf/**'
+      - 'test/**'
+  workflow_dispatch:
+
+concurrency:
+  group: docker-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-push:
+    uses: ./.github/workflows/docker-build.yml
+    secrets: inherit
+    with:
+      ref: ${{ github.sha }}
+      metadata_tags: |
+        type=ref,event=branch,prefix=test-
+        type=sha,prefix=test-sha-,format=short

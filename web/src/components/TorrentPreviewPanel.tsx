@@ -1,15 +1,19 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   ApiError,
   formatBytes,
+  isAbortError,
   PREVIEW_METADATA_TIMEOUT_SECS,
   previewTorrent,
+  queueDownload,
+  magnetForResult,
   releaseTorrentSession,
   torrentStreamUrl,
   type SearchResult,
   type TorrentPreview,
 } from '../api'
 import { usePlayer } from '../player/PlayerContext'
+import { useUi } from '../ui/UiProvider'
 import { trackTorrentSession, untrackTorrentSession } from '../torrentSessionTracking'
 
 type Props = {
@@ -24,6 +28,8 @@ function FileRow({
   onPlay,
   active,
   paused,
+  selected,
+  onToggle,
 }: {
   file: TorrentPreview['files'][0]
   streamOpts: {
@@ -35,9 +41,18 @@ function FileRow({
   onPlay: () => void
   active: boolean
   paused: boolean
+  selected: boolean
+  onToggle: () => void
 }) {
   return (
     <li className="row preview-file-row">
+      <input
+        type="checkbox"
+        className="file-check"
+        checked={selected}
+        onChange={onToggle}
+        aria-label={`Select ${file.path}`}
+      />
       <div className="result-meta">
         <span className="file-path">{file.path}</span>
         <span className="muted">{formatBytes(file.size)}</span>
@@ -65,12 +80,16 @@ function FileRow({
 
 export default function TorrentPreviewPanel({ result, query, onClose }: Props) {
   const { play, toggle, isActive, playing, track } = usePlayer()
+  const { toast } = useUi()
+  const [selected, setSelected] = useState<Set<number>>(() => new Set())
+  const [queueing, setQueueing] = useState(false)
   const [preview, setPreview] = useState<TorrentPreview | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [timedOut, setTimedOut] = useState(false)
 
   useEffect(() => {
+    const ctrl = new AbortController()
     let cancelled = false
     setLoading(true)
     setError(null)
@@ -80,11 +99,12 @@ export default function TorrentPreviewPanel({ result, query, onClose }: Props) {
       infoHash: result.infoHash,
       downloadUrl: result.downloadUrl,
       title: result.title,
-    })
+    }, ctrl.signal)
       .then((data) => {
         if (!cancelled) setPreview(data)
       })
       .catch((err) => {
+        if (isAbortError(err)) return
         if (!cancelled) {
           if (err instanceof ApiError && err.isTimeout) {
             const secs = err.timeoutSecs ?? PREVIEW_METADATA_TIMEOUT_SECS
@@ -101,6 +121,7 @@ export default function TorrentPreviewPanel({ result, query, onClose }: Props) {
       })
     return () => {
       cancelled = true
+      ctrl.abort()
     }
   }, [result])
 
@@ -121,8 +142,48 @@ export default function TorrentPreviewPanel({ result, query, onClose }: Props) {
     title: result.title,
   }
 
-  const audioFiles = preview?.files.filter((f) => f.audio) ?? []
+  const audioFiles = useMemo(() => preview?.files.filter((f) => f.audio) ?? [], [preview])
   const otherFiles = preview?.files.filter((f) => !f.audio) ?? []
+
+  function toggleFile(i: number) {
+    setSelected((s) => {
+      const next = new Set(s)
+      if (next.has(i)) next.delete(i)
+      else next.add(i)
+      return next
+    })
+  }
+
+  const selectedSize = useMemo(
+    () => (preview?.files ?? []).filter((f) => selected.has(f.index)).reduce((n, f) => n + f.size, 0),
+    [preview, selected],
+  )
+
+  async function queue(files?: number[]) {
+    const magnet = magnetForResult(result)
+    if (!magnet) {
+      toast('No magnet, info hash, or download URL for this release', 'error')
+      return
+    }
+    setQueueing(true)
+    try {
+      await queueDownload({
+        query,
+        title: result.title,
+        magnet,
+        infoHash: preview?.infoHash || result.infoHash,
+        indexer: result.indexer,
+        ...(files ? { files, fileCount: preview?.fileCount } : {}),
+      })
+      toast(files ? `Queued ${files.length} file${files.length === 1 ? '' : 's'}: ${result.title}` : `Queued: ${result.title}`, 'success')
+      if (files) setSelected(new Set())
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'already_queued') toast('Already in downloads', 'info')
+      else toast(err instanceof Error ? err.message : 'Download failed', 'error')
+    } finally {
+      setQueueing(false)
+    }
+  }
 
   function handlePlay(filePath: string, streamSrc: string) {
     if (isActive(streamSrc)) {
@@ -161,6 +222,21 @@ export default function TorrentPreviewPanel({ result, query, onClose }: Props) {
         )}
 
         {preview && (
+          <div className="preview-actions">
+            <button
+              type="button"
+              disabled={queueing || selected.size === 0}
+              onClick={() => void queue(Array.from(selected).sort((a, b) => a - b))}
+            >
+              {queueing ? 'Adding…' : selected.size > 0 ? `Download selected (${selected.size} · ${formatBytes(selectedSize)})` : 'Tick files to download only those'}
+            </button>
+            <button type="button" className="btn-secondary" disabled={queueing} onClick={() => void queue()}>
+              Download all ({formatBytes(preview.totalSize)})
+            </button>
+          </div>
+        )}
+
+        {preview && (
           <div className="preview-body">
             <p className="muted preview-summary">
               {preview.name} · {preview.fileCount} file{preview.fileCount === 1 ? '' : 's'} ·{' '}
@@ -170,7 +246,21 @@ export default function TorrentPreviewPanel({ result, query, onClose }: Props) {
             <p className="muted play-hint">Play streams from the swarm; buffering may take a moment.</p>
             {audioFiles.length > 0 && (
               <>
-                <h3>Audio ({audioFiles.length})</h3>
+                <h3>
+                  Audio ({audioFiles.length}){' '}
+                  <button
+                    type="button"
+                    className="text-btn"
+                    onClick={() => setSelected(new Set(audioFiles.map((f) => f.index)))}
+                  >
+                    Select all
+                  </button>{' '}
+                  {selected.size > 0 && (
+                    <button type="button" className="text-btn" onClick={() => setSelected(new Set())}>
+                      Clear
+                    </button>
+                  )}
+                </h3>
                 <ul className="list preview-files">
                   {audioFiles.map((f) => {
                     const streamSrc = torrentStreamUrl({ ...streamOpts, path: f.path })
@@ -182,6 +272,8 @@ export default function TorrentPreviewPanel({ result, query, onClose }: Props) {
                         streamOpts={streamOpts}
                         active={active}
                         paused={active && !playing}
+                        selected={selected.has(f.index)}
+                        onToggle={() => toggleFile(f.index)}
                         onPlay={() => handlePlay(f.path, streamSrc)}
                       />
                     )

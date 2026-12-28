@@ -8,17 +8,22 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/go-resty/resty/v2"
 	log "github.com/dx616b/musicx/internal/log"
 	"github.com/dx616b/musicx/internal/tracing"
+	"github.com/go-resty/resty/v2"
 )
 
 const (
+	// httpTimeout is a hard upper bound per upstream HTTP request.
+	httpTimeout = 60 * time.Second
+
 	// Retry configuration for GetAllIndexers
 	maxRetries       = 5
 	initialRetryWait = 1 * time.Second
@@ -28,6 +33,14 @@ const (
 	fetchInfoHashMaxRetries       = 3
 	fetchInfoHashInitialRetryWait = 500 * time.Millisecond
 )
+
+// searchLimit caps results requested per Prowlarr search (env PROWLARR_SEARCH_LIMIT).
+func searchLimit() int {
+	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("PROWLARR_SEARCH_LIMIT"))); err == nil && n > 0 {
+		return n
+	}
+	return 500
+}
 
 // maskAPIKey masks API keys for logging
 func maskAPIKey(key string) string {
@@ -41,10 +54,22 @@ func maskAPIKey(key string) string {
 }
 
 type Prowlarr struct {
-	client *resty.Client
-	apiURL string
-	apiKey string
+	client          *resty.Client
+	apiURL          string
+	apiKey          string
 	musicCategories []string
+
+	idxMu      sync.Mutex
+	idxList    []*Indexer
+	idxFetched time.Time
+}
+
+// MusicCategories returns the configured music category codes.
+func (j *Prowlarr) MusicCategories() []string {
+	if j == nil {
+		return nil
+	}
+	return append([]string(nil), j.musicCategories...)
 }
 
 func normalizeCategories(categories []string) []string {
@@ -74,6 +99,7 @@ func New(apiURL string, apiKey string, musicCategories []string) *Prowlarr {
 	client := resty.New().
 		// SetDebug(true).
 		SetBaseURL(apiURL).
+		SetTimeout(httpTimeout).
 		SetHeader("X-Api-Key", apiKey).
 		SetRedirectPolicy(NotFollowMagnet())
 	client.SetTransport(tracing.HTTPRoundTripper(client.GetClient().Transport))
@@ -121,7 +147,15 @@ func (j *Prowlarr) GetAllIndexers(ctx context.Context) ([]*Indexer, error) {
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		if attempt > 0 {
 			log.Warnf("Prowlarr.GetAllIndexers: Retry attempt %d/%d after %v", attempt, maxRetries, retryWait)
-			time.Sleep(retryWait)
+			if ctx != nil {
+				select {
+				case <-time.After(retryWait):
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			} else {
+				time.Sleep(retryWait)
+			}
 			// Exponential backoff: double the wait time, capped at maxRetryWait
 			retryWait = retryWait * 2
 			if retryWait > maxRetryWait {
@@ -772,6 +806,11 @@ func findVideoFileIndex(files []File) int {
 // SearchTorrentsAllIndexers searches across enabled indexers.
 // When musicOnly is true, configured music categories (or type=music) are used.
 func (j *Prowlarr) SearchTorrentsAllIndexers(ctx context.Context, name string, musicOnly bool) ([]*Torrent, error) {
+	return j.searchPerIndexer(ctx, name, musicOnly)
+}
+
+// searchAggregate is the single-request search across every enabled indexer.
+func (j *Prowlarr) searchAggregate(ctx context.Context, name string, musicOnly bool) ([]*Torrent, error) {
 	if musicOnly {
 		log.Infof("Prowlarr: Starting music search for '%s' across all indexers", name)
 	} else {
@@ -781,7 +820,7 @@ func (j *Prowlarr) SearchTorrentsAllIndexers(ctx context.Context, name string, m
 	result := []*Torrent{}
 	req := j.restyR(ctx).
 		SetQueryParam("query", name).
-		SetQueryParam("limit", "1000").
+		SetQueryParam("limit", strconv.Itoa(searchLimit())).
 		SetResult(&result)
 	if musicOnly {
 		if len(j.musicCategories) > 0 {

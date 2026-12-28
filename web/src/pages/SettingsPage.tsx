@@ -1,217 +1,286 @@
-import { FormEvent, useEffect, useState } from 'react'
-import { getSettings, saveSettings, type AppSettings } from '../api'
+import { FormEvent, useCallback, useEffect, useState } from 'react'
+import { getHealth, getSettings, saveSettings, testConnection, type AppSettings } from '../api'
+import { useUi } from '../ui/UiProvider'
+
+type Service = 'prowlarr' | 'jackett' | 'transmission'
+type TestState = { busy: boolean; ok?: boolean; message?: string }
+
+const PRESET_CATEGORIES = [
+  { code: '3000', label: 'Audio' },
+  { code: '3010', label: 'MP3' },
+  { code: '3030', label: 'Audiobook' },
+  { code: '3040', label: 'Lossless' },
+]
+
+function parseCodes(raw: string) {
+  return Array.from(new Set(raw.split(',').map((c) => c.trim()).filter(Boolean)))
+}
+
+function CategoryPicker({
+  value,
+  onChange,
+  idPrefix,
+}: {
+  value: string[]
+  onChange: (next: string[]) => void
+  idPrefix: string
+}) {
+  const presetCodes = PRESET_CATEGORIES.map((p) => p.code)
+  const custom = value.filter((c) => !presetCodes.includes(c)).join(',')
+  const toggle = (code: string) =>
+    onChange(value.includes(code) ? value.filter((c) => c !== code) : [...value, code])
+  return (
+    <div className="category-picker">
+      <span className="field-label">Music categories</span>
+      <div className="category-options">
+        {PRESET_CATEGORIES.map((p) => (
+          <label key={p.code} className="check">
+            <input type="checkbox" checked={value.includes(p.code)} onChange={() => toggle(p.code)} />
+            {p.label} <span className="muted">{p.code}</span>
+          </label>
+        ))}
+      </div>
+      <input
+        id={`${idPrefix}-custom`}
+        type="text"
+        aria-label="Custom category codes"
+        placeholder="Other codes, comma separated"
+        value={custom}
+        onChange={(e) => onChange([...value.filter((c) => presetCodes.includes(c)), ...parseCodes(e.target.value)])}
+      />
+      <span className="muted hint">None selected means all categories are searched.</span>
+    </div>
+  )
+}
+
+function StatusLine({ configured, test }: { configured: boolean | undefined; test?: TestState }) {
+  if (test?.busy) return <span className="muted">Testing…</span>
+  if (test?.message) {
+    return <span className={test.ok ? 'status-ok' : 'error'} role="status">{test.ok ? '✓ ' : '✕ '}{test.message}</span>
+  }
+  return (
+    <span className="muted">
+      <span className={`dot ${configured ? 'dot-on' : 'dot-off'}`} aria-hidden="true" />
+      {configured ? 'Configured' : 'Not configured'}
+    </span>
+  )
+}
 
 export default function SettingsPage() {
+  const { toast } = useUi()
   const [settings, setSettings] = useState<AppSettings | null>(null)
+  const [health, setHealth] = useState<{ prowlarr: boolean; jackett: boolean; transmission: boolean } | null>(null)
   const [prowlarrUrl, setProwlarrUrl] = useState('')
   const [prowlarrKey, setProwlarrKey] = useState('')
-  const [prowlarrMusicCategories, setProwlarrMusicCategories] = useState('')
+  const [prowlarrCats, setProwlarrCats] = useState<string[]>([])
   const [jackettUrl, setJackettUrl] = useState('')
   const [jackettKey, setJackettKey] = useState('')
-  const [jackettMusicCategories, setJackettMusicCategories] = useState('')
-  const [transmissionUrl, setTransmissionUrl] = useState('')
-  const [transmissionUser, setTransmissionUser] = useState('')
-  const [transmissionPass, setTransmissionPass] = useState('')
+  const [jackettCats, setJackettCats] = useState<string[]>([])
+  const [txUrl, setTxUrl] = useState('')
+  const [txUser, setTxUser] = useState('')
+  const [txPass, setTxPass] = useState('')
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const [saved, setSaved] = useState(false)
+  const [dirty, setDirty] = useState(false)
+  const [tests, setTests] = useState<Partial<Record<Service, TestState>>>({})
+
+  const applySettings = useCallback((s: AppSettings) => {
+    setSettings(s)
+    setProwlarrUrl(s.prowlarr.url)
+    setProwlarrCats(s.prowlarr.musicCategories ?? [])
+    setJackettUrl(s.jackett.url)
+    setJackettCats(s.jackett.musicCategories ?? [])
+    setTxUrl(s.transmission.url)
+    setTxUser(s.transmission.username)
+    setProwlarrKey('')
+    setJackettKey('')
+    setTxPass('')
+    setDirty(false)
+  }, [])
+
+  const refreshHealth = useCallback(() => {
+    getHealth().then(setHealth).catch(() => setHealth(null))
+  }, [])
 
   useEffect(() => {
     let cancelled = false
-    setLoading(true)
-    setError(null)
-    void getSettings()
-      .then((s) => {
-        if (cancelled) return
-        setSettings(s)
-        setProwlarrUrl(s.prowlarr.url)
-        setProwlarrMusicCategories((s.prowlarr.musicCategories ?? []).join(','))
-        setJackettUrl(s.jackett.url)
-        setJackettMusicCategories((s.jackett.musicCategories ?? []).join(','))
-        setTransmissionUrl(s.transmission.url)
-        setTransmissionUser(s.transmission.username)
-        setProwlarrKey('')
-        setJackettKey('')
-        setTransmissionPass('')
-      })
-      .catch((err) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : 'Failed to load settings')
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false)
-      })
+    getSettings()
+      .then((s) => !cancelled && applySettings(s))
+      .catch((err) => toast(err instanceof Error ? err.message : 'Failed to load settings', 'error'))
+      .finally(() => !cancelled && setLoading(false))
+    refreshHealth()
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [applySettings, refreshHealth, toast])
 
-  function parseCategoryCodes(raw: string) {
-    const seen = new Set<string>()
-    const out: string[] = []
-    for (const part of raw.split(',')) {
-      const code = part.trim()
-      if (!code || seen.has(code)) continue
-      seen.add(code)
-      out.push(code)
+  useEffect(() => {
+    if (!dirty) return
+    const warn = (e: BeforeUnloadEvent) => e.preventDefault()
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [dirty])
+
+  const edit = <T,>(setter: (v: T) => void) => (v: T) => {
+    setter(v)
+    setDirty(true)
+    setTests({})
+  }
+
+  async function runTest(service: Service) {
+    const urlByService = { prowlarr: prowlarrUrl, jackett: jackettUrl, transmission: txUrl }
+    if (!urlByService[service].trim()) {
+      setTests((t) => ({ ...t, [service]: { busy: false, ok: false, message: 'Enter a URL first' } }))
+      return
     }
-    return out
+    setTests((t) => ({ ...t, [service]: { busy: true } }))
+    try {
+      const res = await testConnection({
+        service,
+        url: urlByService[service].trim(),
+        apiKey: service === 'prowlarr' ? prowlarrKey.trim() : service === 'jackett' ? jackettKey.trim() : undefined,
+        username: service === 'transmission' ? txUser.trim() : undefined,
+        password: service === 'transmission' ? txPass : undefined,
+      })
+      setTests((t) => ({ ...t, [service]: { busy: false, ok: res.ok, message: res.message } }))
+    } catch (err) {
+      setTests((t) => ({
+        ...t,
+        [service]: { busy: false, ok: false, message: err instanceof Error ? err.message : 'Test failed' },
+      }))
+    }
   }
 
   async function onSubmit(e: FormEvent) {
     e.preventDefault()
+    if (!prowlarrUrl.trim() && !jackettUrl.trim()) {
+      toast('Configure at least one of Prowlarr or Jackett', 'error')
+      return
+    }
     setSaving(true)
-    setError(null)
-    setSaved(false)
     try {
-      const body = {
+      const next = await saveSettings({
         prowlarr: {
           url: prowlarrUrl.trim(),
           ...(prowlarrKey.trim() ? { apiKey: prowlarrKey.trim() } : {}),
-          musicCategories: parseCategoryCodes(prowlarrMusicCategories),
+          musicCategories: prowlarrCats,
         },
         jackett: {
           url: jackettUrl.trim(),
           ...(jackettKey.trim() ? { apiKey: jackettKey.trim() } : {}),
-          musicCategories: parseCategoryCodes(jackettMusicCategories),
+          musicCategories: jackettCats,
         },
-        transmission: {
-          url: transmissionUrl.trim(),
-          username: transmissionUser.trim(),
-          ...(transmissionPass ? { password: transmissionPass } : {}),
-        },
-      }
-      const next = await saveSettings(body)
-      setSettings(next)
-      setProwlarrKey('')
-      setJackettKey('')
-      setTransmissionPass('')
-      setSaved(true)
+        transmission: { url: txUrl.trim(), username: txUser.trim(), ...(txPass ? { password: txPass } : {}) },
+      })
+      applySettings(next)
+      setTests({})
+      refreshHealth()
+      toast('Settings saved', 'success')
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Save failed')
+      toast(err instanceof Error ? err.message : 'Save failed', 'error')
     } finally {
       setSaving(false)
     }
+  }
+
+  function TestButton({ service }: { service: Service }) {
+    return (
+      <button type="button" className="btn-secondary" disabled={tests[service]?.busy} onClick={() => void runTest(service)}>
+        Test connection
+      </button>
+    )
   }
 
   return (
     <div className="page">
       <h1>Settings</h1>
       <p className="muted">
-        Configure indexers and Transmission. Changes apply immediately and are saved to{' '}
-        <code>{settings?.overridePath ?? 'data/settings.yaml'}</code> (base config is read-only in Docker).
+        Changes apply immediately and are saved to <code>{settings?.overridePath ?? 'data/settings.yaml'}</code>.
       </p>
-
       {loading && <p className="muted">Loading…</p>}
-      {error && <p className="error">{error}</p>}
-      {saved && <p className="muted">Settings saved.</p>}
 
       {!loading && (
-        <form className="settings-form card" onSubmit={onSubmit}>
-          <fieldset>
-            <legend>Prowlarr</legend>
+        <form className="settings-form" onSubmit={onSubmit}>
+          <section className="card settings-card">
+            <div className="settings-card-head">
+              <h2>Prowlarr</h2>
+              <StatusLine configured={health?.prowlarr} test={tests.prowlarr} />
+            </div>
             <label>
               URL
-              <input
-                type="url"
-                value={prowlarrUrl}
-                onChange={(e) => setProwlarrUrl(e.target.value)}
-                placeholder="https://prowlarr.example:9696"
-              />
+              <input type="url" value={prowlarrUrl} onChange={(e) => edit(setProwlarrUrl)(e.target.value)} placeholder="http://prowlarr:9696" />
             </label>
             <label>
               API key
               <input
                 type="password"
                 value={prowlarrKey}
-                onChange={(e) => setProwlarrKey(e.target.value)}
-                placeholder={settings?.prowlarr.apiKeySet ? settings.prowlarr.apiKey ?? '••••••••' : 'Required when URL is set'}
+                onChange={(e) => edit(setProwlarrKey)(e.target.value)}
+                placeholder={settings?.prowlarr.apiKeySet ? 'Saved — leave blank to keep' : 'Required when URL is set'}
                 autoComplete="off"
               />
             </label>
-            <label>
-              Music category codes
-              <input
-                type="text"
-                value={prowlarrMusicCategories}
-                onChange={(e) => setProwlarrMusicCategories(e.target.value)}
-                placeholder="3000,3010,3040"
-              />
-            </label>
-          </fieldset>
+            <CategoryPicker value={prowlarrCats} onChange={edit(setProwlarrCats)} idPrefix="prowlarr" />
+            <TestButton service="prowlarr" />
+          </section>
 
-          <fieldset>
-            <legend>Jackett</legend>
+          <section className="card settings-card">
+            <div className="settings-card-head">
+              <h2>Jackett</h2>
+              <StatusLine configured={health?.jackett} test={tests.jackett} />
+            </div>
             <label>
               URL
-              <input
-                type="url"
-                value={jackettUrl}
-                onChange={(e) => setJackettUrl(e.target.value)}
-                placeholder="https://jackett.example:9117"
-              />
+              <input type="url" value={jackettUrl} onChange={(e) => edit(setJackettUrl)(e.target.value)} placeholder="http://jackett:9117" />
             </label>
             <label>
               API key
               <input
                 type="password"
                 value={jackettKey}
-                onChange={(e) => setJackettKey(e.target.value)}
-                placeholder={settings?.jackett.apiKeySet ? settings.jackett.apiKey ?? '••••••••' : 'Required when URL is set'}
+                onChange={(e) => edit(setJackettKey)(e.target.value)}
+                placeholder={settings?.jackett.apiKeySet ? 'Saved — leave blank to keep' : 'Required when URL is set'}
                 autoComplete="off"
               />
             </label>
-            <label>
-              Music category codes
-              <input
-                type="text"
-                value={jackettMusicCategories}
-                onChange={(e) => setJackettMusicCategories(e.target.value)}
-                placeholder="3000,3010,3040"
-              />
-            </label>
-          </fieldset>
+            <CategoryPicker value={jackettCats} onChange={edit(setJackettCats)} idPrefix="jackett" />
+            <TestButton service="jackett" />
+          </section>
 
-          <fieldset>
-            <legend>Transmission</legend>
+          <section className="card settings-card">
+            <div className="settings-card-head">
+              <h2>Transmission</h2>
+              <StatusLine configured={health?.transmission} test={tests.transmission} />
+            </div>
             <label>
               RPC URL
-              <input
-                type="url"
-                value={transmissionUrl}
-                onChange={(e) => setTransmissionUrl(e.target.value)}
-                placeholder="http://127.0.0.1:9091/transmission/rpc"
-              />
+              <input type="url" value={txUrl} onChange={(e) => edit(setTxUrl)(e.target.value)} placeholder="http://transmission:9091/transmission/rpc" />
             </label>
-            <label>
-              Username
-              <input
-                type="text"
-                value={transmissionUser}
-                onChange={(e) => setTransmissionUser(e.target.value)}
-                autoComplete="off"
-              />
-            </label>
-            <label>
-              Password
-              <input
-                type="password"
-                value={transmissionPass}
-                onChange={(e) => setTransmissionPass(e.target.value)}
-                placeholder={settings?.transmission.passwordSet ? 'Leave blank to keep current' : 'Optional'}
-                autoComplete="new-password"
-              />
-            </label>
-          </fieldset>
+            <div className="settings-pair">
+              <label>
+                Username
+                <input type="text" value={txUser} onChange={(e) => edit(setTxUser)(e.target.value)} autoComplete="off" />
+              </label>
+              <label>
+                Password
+                <input
+                  type="password"
+                  value={txPass}
+                  onChange={(e) => edit(setTxPass)(e.target.value)}
+                  placeholder={settings?.transmission.passwordSet ? 'Saved — leave blank to keep' : 'Optional'}
+                  autoComplete="new-password"
+                />
+              </label>
+            </div>
+            <TestButton service="transmission" />
+          </section>
 
-          <p className="muted settings-hint">
-            At least one of Prowlarr or Jackett must be configured. Leave API key / password blank to keep the existing value.
-            Use music category codes like <code>3000,3010,3040</code>; leave empty to search all categories.
-          </p>
-
-          <button type="submit" disabled={saving}>
-            {saving ? 'Saving…' : 'Save settings'}
-          </button>
+          <div className="settings-actions">
+            <button type="submit" disabled={saving || !dirty}>
+              {saving ? 'Saving…' : 'Save settings'}
+            </button>
+            {dirty && <span className="muted">Unsaved changes</span>}
+          </div>
         </form>
       )}
     </div>

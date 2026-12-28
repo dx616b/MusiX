@@ -1,6 +1,7 @@
 package jackett
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/xml"
@@ -39,6 +40,10 @@ type Jackett struct {
 	idxMapMu      sync.Mutex
 	idxMapLoaded  bool
 	idxDisplayMap map[string]string // lowercased id or name -> canonical display title
+
+	listMu      sync.Mutex
+	listCache   []IndexerSummary
+	listFetched time.Time
 }
 
 func normalizeBaseURL(s string) string {
@@ -73,6 +78,7 @@ func New(baseURL, apiKey string, musicCategories []string) *Jackett {
 
 	c := resty.New().
 		SetBaseURL(baseURL).
+		SetTimeout(60*time.Second).
 		// Jackett uses apikey query param, not header.
 		// Keep redirect handling default.
 		SetHeader("Accept", "application/xml, application/rss+xml, */*")
@@ -433,7 +439,7 @@ func (j *Jackett) searchTorznab(ctx context.Context, q, function string, categor
 	params.Set("q", q)
 	params.Set("apikey", j.apiKey)
 	params.Set("offset", "0")
-	params.Set("limit", "5000")
+	params.Set("limit", "1000")
 	params.Set("extended", "1")
 	for _, c := range categories {
 		c = strings.TrimSpace(c)
@@ -460,11 +466,9 @@ func (j *Jackett) searchTorznab(ctx context.Context, q, function string, categor
 		return nil, fmt.Errorf("jackett torznab http %d: %s", resp.StatusCode(), truncateForLog(body, 2000))
 	}
 
-	body := string(resp.Body())
 	log.Infof("Jackett: Torznab request success - function=%s http=%d bytes=%d",
-		function, resp.StatusCode(), len(body))
-
-	torrents, perr := parseTorznabRSS(strings.NewReader(body))
+		function, resp.StatusCode(), len(resp.Body()))
+	torrents, perr := parseTorznabRSS(bytes.NewReader(resp.Body()))
 	if perr != nil {
 		log.Errorf("Jackett: Torznab RSS parse failed - function=%s: %v", function, perr)
 		return nil, perr
@@ -506,6 +510,16 @@ func (j *Jackett) SearchMusicTorrentsAllIndexers(ctx context.Context, q string) 
 
 // SearchTorrentsAllIndexers searches all categories when musicOnly is false.
 func (j *Jackett) SearchTorrentsAllIndexers(ctx context.Context, q string, musicOnly bool) ([]*prowlarr.Torrent, error) {
+	ts, err := j.searchPerIndexer(ctx, q, musicOnly)
+	var partial *prowlarr.PartialError
+	if err == nil || errors.As(err, &partial) || !errors.Is(err, errIndexerListUnavailable) {
+		return ts, err
+	}
+	log.Warnf("Jackett: per-indexer search unavailable, using aggregate search: %v", err)
+	return j.searchAggregate(ctx, q, musicOnly)
+}
+
+func (j *Jackett) searchAggregate(ctx context.Context, q string, musicOnly bool) ([]*prowlarr.Torrent, error) {
 	if musicOnly {
 		return j.SearchMusicTorrentsAllIndexers(ctx, q)
 	}

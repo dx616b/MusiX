@@ -1,12 +1,10 @@
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { FormEvent, useCallback, useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import TorrentPreviewPanel from '../components/TorrentPreviewPanel'
+import ResultList from '../components/ResultList'
 import {
-  formatBytes,
   getStoredSearch,
+  isAbortError,
   listSearches,
-  magnetForResult,
-  queueDownload,
   search,
   type SearchHistory,
   type SearchResult,
@@ -15,164 +13,134 @@ import {
 export default function SearchPage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const [query, setQuery] = useState(() => searchParams.get('q') ?? '')
+  const [activeQuery, setActiveQuery] = useState('')
   const [musicOnly, setMusicOnly] = useState(() => searchParams.get('musicOnly') !== '0')
+  const [relevantOnly, setRelevantOnly] = useState(() => searchParams.get('relevant') !== '0')
   const [loading, setLoading] = useState(false)
+  const [searched, setSearched] = useState(false)
   const [fromCache, setFromCache] = useState(false)
+  const [missing, setMissing] = useState<string[]>([])
   const [error, setError] = useState<string | null>(null)
   const [results, setResults] = useState<SearchResult[]>([])
   const [history, setHistory] = useState<SearchHistory[]>([])
-  const [queueing, setQueueing] = useState<string | null>(null)
-  const [preview, setPreview] = useState<SearchResult | null>(null)
-  const [titleFilter, setTitleFilter] = useState('')
-  const [indexerFilter, setIndexerFilter] = useState('all')
-  const [minSeeders, setMinSeeders] = useState('')
-  const [maxSizeGb, setMaxSizeGb] = useState('')
   const lastRan = useRef('')
+  const abortRef = useRef<AbortController | null>(null)
 
   const loadHistory = useCallback(async () => {
     try {
       const data = await listSearches(12)
       setHistory(data.searches ?? [])
     } catch {
-      /* optional sidebar */
+      /* optional */
     }
   }, [])
 
-  const loadCached = useCallback(async (q: string) => {
-    try {
-      const row = await getStoredSearch(q)
-      setResults(row.results ?? [])
-      setFromCache(true)
+  const executeSearch = useCallback(
+    async (q: string, musicMode: boolean, relevant: boolean) => {
+      const trimmed = q.trim()
+      if (!trimmed) return
+      abortRef.current?.abort()
+      const ctrl = new AbortController()
+      abortRef.current = ctrl
+      setLoading(true)
+      setFromCache(false)
       setError(null)
-      return true
-    } catch {
-      return false
-    }
-  }, [])
+      setMissing([])
+      setActiveQuery(trimmed)
+      try {
+        const data = await search(trimmed, musicMode, ctrl.signal, relevant)
+        setResults(data.results ?? [])
+        setMissing([...(data.pendingIndexers ?? []), ...(data.failedIndexers ?? [])])
+        setSearched(true)
+        void loadHistory()
+      } catch (err) {
+        if (isAbortError(err)) return
+        setResults([])
+        setSearched(true)
+        setError(err instanceof Error ? err.message : 'Search failed')
+      } finally {
+        if (abortRef.current === ctrl) setLoading(false)
+      }
+    },
+    [loadHistory],
+  )
 
-  const executeSearch = useCallback(async (q: string, musicMode: boolean) => {
-    const trimmed = q.trim()
-    if (!trimmed) return
-    setLoading(true)
-    setFromCache(false)
-    setError(null)
-    try {
-      const data = await search(trimmed, musicMode)
-      setResults(data.results ?? [])
-      await loadHistory()
-    } catch (err) {
-      setResults([])
-      setError(err instanceof Error ? err.message : 'Search failed')
-    } finally {
-      setLoading(false)
-    }
-  }, [loadHistory])
+  const loadCached = useCallback(
+    async (q: string, musicMode: boolean, relevant: boolean) => {
+      abortRef.current?.abort()
+      const ctrl = new AbortController()
+      abortRef.current = ctrl
+      setLoading(true)
+      setError(null)
+      try {
+        const row = await getStoredSearch(q, ctrl.signal)
+        setResults(row.results ?? [])
+        setActiveQuery(q)
+        setFromCache(true)
+        setMissing([])
+        setSearched(true)
+        setLoading(false)
+      } catch (err) {
+        if (isAbortError(err)) return
+        void executeSearch(q, musicMode, relevant)
+      }
+    },
+    [executeSearch],
+  )
 
   useEffect(() => {
-    loadHistory()
+    void loadHistory()
   }, [loadHistory])
+
+  useEffect(() => () => abortRef.current?.abort(), [])
 
   useEffect(() => {
     const q = searchParams.get('q')?.trim() ?? ''
-    const cached = searchParams.get('cached') === '1'
-    const musicParam = searchParams.get('musicOnly')
-    const nextMusicOnly = musicParam !== '0'
+    const nextMusicOnly = searchParams.get('musicOnly') !== '0'
+    const nextRelevant = searchParams.get('relevant') !== '0'
     setQuery(q)
     setMusicOnly(nextMusicOnly)
+    setRelevantOnly(nextRelevant)
     if (!q || q === lastRan.current) return
     lastRan.current = q
-
-    if (cached) {
-      setLoading(true)
-      void loadCached(q).then((ok) => {
-        if (!ok) void executeSearch(q, nextMusicOnly)
-        setLoading(false)
-      })
-      return
-    }
-    void executeSearch(q, nextMusicOnly)
+    if (searchParams.get('cached') === '1') void loadCached(q, nextMusicOnly, nextRelevant)
+    else void executeSearch(q, nextMusicOnly, nextRelevant)
   }, [searchParams, executeSearch, loadCached])
 
-  async function onSubmit(e: FormEvent) {
+  function onSubmit(e: FormEvent) {
     e.preventDefault()
     const trimmed = query.trim()
     if (!trimmed) return
     lastRan.current = trimmed
-    setSearchParams({ q: trimmed, musicOnly: musicOnly ? '1' : '0' })
-    await executeSearch(trimmed, musicOnly)
-  }
-
-  async function onDownload(r: SearchResult) {
-    const magnet = magnetForResult(r)
-    if (!magnet) {
-      setError('No magnet, info hash, or download URL for this release')
-      return
-    }
-    setQueueing(r.title)
-    setError(null)
-    try {
-      await queueDownload({
-        query: query.trim(),
-        title: r.title,
-        magnet,
-        infoHash: r.infoHash,
-        indexer: r.indexer,
-      })
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Download failed')
-    } finally {
-      setQueueing(null)
-    }
-  }
-
-  const indexers = useMemo(() => {
-    return Array.from(new Set(results.map((r) => r.indexer).filter(Boolean))).sort((a, b) =>
-      a.localeCompare(b),
-    )
-  }, [results])
-
-  const filteredResults = useMemo(() => {
-    const text = titleFilter.trim().toLowerCase()
-    const min = Number(minSeeders)
-    const maxBytes = Number(maxSizeGb) * 1024 * 1024 * 1024
-
-    return results.filter((r) => {
-      if (indexerFilter !== 'all' && r.indexer !== indexerFilter) return false
-      if (text && !`${r.title} ${r.indexer}`.toLowerCase().includes(text)) return false
-      if (!Number.isNaN(min) && minSeeders.trim() !== '' && r.seeders < min) return false
-      if (!Number.isNaN(maxBytes) && maxSizeGb.trim() !== '' && r.size > maxBytes) return false
-      return true
-    })
-  }, [results, titleFilter, indexerFilter, minSeeders, maxSizeGb])
-
-  function clearFilters() {
-    setTitleFilter('')
-    setIndexerFilter('all')
-    setMinSeeders('')
-    setMaxSizeGb('')
+    setSearchParams({ q: trimmed, musicOnly: musicOnly ? '1' : '0', relevant: relevantOnly ? '1' : '0' })
+    void executeSearch(trimmed, musicOnly, relevantOnly)
   }
 
   return (
     <div className="page">
-      <h1>Search torrents</h1>
-      <p className="muted">Search Prowlarr and Jackett. Toggle music-only mode as needed.</p>
+      <h1>Search</h1>
       <form className="search-form" onSubmit={onSubmit}>
         <input
           type="search"
           placeholder="Artist, album, discography…"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
+          aria-label="Search query"
+          autoFocus
         />
-        <label className="search-toggle">
-          <input
-            type="checkbox"
-            checked={musicOnly}
-            onChange={(e) => setMusicOnly(e.target.checked)}
-          />
+        <label className="search-toggle" title="Only show music releases">
+          <input type="checkbox" checked={musicOnly} onChange={(e) => setMusicOnly(e.target.checked)} />
           Music only
         </label>
-        <button type="submit" disabled={loading}>{loading ? 'Searching…' : 'Search'}</button>
+        <label className="search-toggle" title="Hide results whose title doesn't contain your search words">
+          <input type="checkbox" checked={relevantOnly} onChange={(e) => setRelevantOnly(e.target.checked)} />
+          Relevant only
+        </label>
+        <button type="submit" disabled={loading || !query.trim()}>
+          {loading ? 'Searching…' : 'Search'}
+        </button>
       </form>
+
       {history.length > 0 && (
         <div className="recent-searches">
           <span className="muted">Recent:</span>
@@ -185,7 +153,8 @@ export default function SearchPage() {
               onClick={() => {
                 lastRan.current = s.query
                 setQuery(s.query)
-                setSearchParams({ q: s.query, cached: '1', musicOnly: musicOnly ? '1' : '0' })
+                setSearchParams({ q: s.query, cached: '1', musicOnly: musicOnly ? '1' : '0', relevant: relevantOnly ? '1' : '0' })
+                void loadCached(s.query, musicOnly, relevantOnly)
               }}
             >
               {s.query}
@@ -193,101 +162,58 @@ export default function SearchPage() {
           ))}
         </div>
       )}
-      {fromCache && results.length > 0 && (
+
+      {loading && (
+        <div className="skeleton-list" aria-hidden="true">
+          {[0, 1, 2, 3].map((i) => (
+            <div key={i} className="skeleton-row" />
+          ))}
+        </div>
+      )}
+      {loading && (
+        <p className="muted" role="status">
+          Searching indexers… slow ones are skipped after a few seconds.
+        </p>
+      )}
+
+      {fromCache && !loading && results.length > 0 && (
         <p className="muted cache-hint">
           Showing saved results.{' '}
-          <button type="button" className="text-btn" onClick={() => void executeSearch(query, musicOnly)}>
+          <button type="button" className="text-btn" onClick={() => void executeSearch(activeQuery, musicOnly, relevantOnly)}>
             Search again
           </button>
         </p>
       )}
-      {error && <p className="error">{error}</p>}
-      {results.length > 0 && (
-        <div className="card filters-panel">
-          <div className="filters-head">
-            <strong>Filters</strong>
-            <button type="button" className="text-btn" onClick={clearFilters}>
-              Clear
-            </button>
-          </div>
-          <div className="filters-grid">
-            <label>
-              <span className="muted">Title or indexer</span>
-              <input
-                type="text"
-                value={titleFilter}
-                onChange={(e) => setTitleFilter(e.target.value)}
-                placeholder="Filter results..."
-              />
-            </label>
-            <label>
-              <span className="muted">Indexer</span>
-              <select value={indexerFilter} onChange={(e) => setIndexerFilter(e.target.value)}>
-                <option value="all">All indexers</option>
-                {indexers.map((indexer) => (
-                  <option key={indexer} value={indexer}>
-                    {indexer}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label>
-              <span className="muted">Min seeders</span>
-              <input
-                type="number"
-                min={0}
-                step={1}
-                value={minSeeders}
-                onChange={(e) => setMinSeeders(e.target.value)}
-                placeholder="0"
-              />
-            </label>
-            <label>
-              <span className="muted">Max size (GB)</span>
-              <input
-                type="number"
-                min={0}
-                step={0.1}
-                value={maxSizeGb}
-                onChange={(e) => setMaxSizeGb(e.target.value)}
-                placeholder="Any"
-              />
-            </label>
-          </div>
-          <p className="muted filters-summary">
-            Showing {filteredResults.length} of {results.length} results
+      {!loading && missing.length > 0 && (
+        <p className="warn-banner" role="status">
+          {missing.length} indexer{missing.length === 1 ? '' : 's'} didn’t respond in time
+          <span className="muted"> ({missing.slice(0, 4).join(', ')}{missing.length > 4 ? ', …' : ''})</span>.{' '}
+          <button type="button" className="text-btn" onClick={() => void executeSearch(activeQuery, musicOnly, relevantOnly)}>
+            Search again
+          </button>
+        </p>
+      )}
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+
+      {!loading && <ResultList results={results} query={activeQuery} />}
+
+      {!loading && !error && searched && results.length === 0 && (
+        <div className="empty-state">
+          <strong>No results for “{activeQuery}”.</strong>
+          <p className="muted">
+            Try fewer words{musicOnly ? ', or turn off “Music only” to include every category' : ''}.
           </p>
         </div>
       )}
-      <ul className="list">
-        {filteredResults.map((r) => (
-          <li key={`${r.infoHash || r.title}-${r.indexer}`} className="row result-row">
-            <div className="result-meta">
-              <strong>{r.title}</strong>
-              <span className="muted">
-                {r.indexer} · {formatBytes(r.size)} · {r.seeders} seeders
-              </span>
-            </div>
-            <div className="row-actions">
-              <button type="button" className="btn-secondary" onClick={() => setPreview(r)}>
-                Preview
-              </button>
-              <button
-                type="button"
-                disabled={queueing === r.title}
-                onClick={() => onDownload(r)}
-              >
-                {queueing === r.title ? 'Adding…' : 'Download'}
-              </button>
-            </div>
-          </li>
-        ))}
-      </ul>
-      {results.length > 0 && filteredResults.length === 0 && (
-        <p className="muted">No results match the current filters.</p>
-      )}
-      {preview && (
-        <TorrentPreviewPanel result={preview} query={query.trim()} onClose={() => setPreview(null)} />
+      {!searched && !loading && history.length === 0 && (
+        <div className="empty-state">
+          <strong>Find music torrents</strong>
+          <p className="muted">Search Prowlarr and Jackett at once. Preview files and stream before you download.</p>
+        </div>
       )}
     </div>
   )
