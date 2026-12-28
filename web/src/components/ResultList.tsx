@@ -6,9 +6,16 @@ import { useUi } from '../ui/UiProvider'
 
 const PAGE_SIZE = 100
 
-function resultKey(r: SearchResult) {
-  return `${r.infoHash || r.title}-${r.indexer}`
+// Lowercase, strip accents and punctuation so "Beyoncé - Lemonade" matches "beyonce lemonade".
+function fold(s: string) {
+  return s
+    .normalize('NFD')
+    .replace(/\p{M}/gu, '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim()
 }
+
 
 const ResultRow = memo(function ResultRow({
   r,
@@ -69,6 +76,13 @@ export default function ResultList({ results, query }: { results: SearchResult[]
   const dMax = useDeferredValue(maxSizeGb)
   const dFormat = useDeferredValue(formatFilter)
 
+  // Position in the original list: unique even when two results share title, indexer and hash.
+  const ids = useMemo(() => {
+    const m = new Map<SearchResult, number>()
+    results.forEach((r, i) => m.set(r, i))
+    return m
+  }, [results])
+
   const qualities = useMemo(() => {
     const m = new Map<SearchResult, Quality>()
     for (const r of results) m.set(r, parseQuality(r.title))
@@ -86,14 +100,22 @@ export default function ResultList({ results, query }: { results: SearchResult[]
     [results],
   )
 
+  // A remembered indexer/format that the current results don't have would hide everything while the
+  // dropdown still reads "All"; treat it as "all" until it is available again.
+  const effIndexer = dIndexer !== 'all' && indexers.includes(dIndexer) ? dIndexer : 'all'
+  const effFormat = dFormat !== 'all' && formats.includes(dFormat) ? dFormat : 'all'
+
   const filtered = useMemo(() => {
-    const text = dTitle.trim().toLowerCase()
+    const words = fold(dTitle).split(' ').filter(Boolean)
     const min = Number(dMin)
     const maxBytes = Number(dMax) * 1024 * 1024 * 1024
     const out = results.filter((r) => {
-      if (dIndexer !== 'all' && r.indexer !== dIndexer) return false
-      if (dFormat !== 'all' && qualities.get(r)?.format !== dFormat) return false
-      if (text && !`${r.title} ${r.indexer}`.toLowerCase().includes(text)) return false
+      if (effIndexer !== 'all' && r.indexer !== effIndexer) return false
+      if (effFormat !== 'all' && qualities.get(r)?.format !== effFormat) return false
+      if (words.length > 0) {
+        const hay = fold(`${r.title} ${r.indexer}`)
+        if (!words.every((w) => hay.includes(w))) return false
+      }
       if (dMin.trim() !== '' && !Number.isNaN(min) && r.seeders < min) return false
       if (dMax.trim() !== '' && !Number.isNaN(maxBytes) && r.size > maxBytes) return false
       return true
@@ -102,7 +124,7 @@ export default function ResultList({ results, query }: { results: SearchResult[]
     else if (sort === 'title') out.sort((a, b) => a.title.localeCompare(b.title))
     else if (sort === 'seeders') out.sort((a, b) => b.seeders - a.seeders)
     return out
-  }, [results, qualities, dTitle, dIndexer, dFormat, dMin, dMax, sort])
+  }, [results, qualities, dTitle, effIndexer, effFormat, dMin, dMax, sort])
 
   useEffect(() => {
     setVisibleCount(PAGE_SIZE)
@@ -117,7 +139,7 @@ export default function ResultList({ results, query }: { results: SearchResult[]
         toast('No magnet, info hash, or download URL for this release', 'error')
         return
       }
-      const key = resultKey(r)
+      const key = String(ids.get(r))
       setBusyKey(key)
       try {
         await queueDownload({ query, title: r.title, magnet, infoHash: r.infoHash, indexer: r.indexer })
@@ -134,7 +156,7 @@ export default function ResultList({ results, query }: { results: SearchResult[]
         setBusyKey(null)
       }
     },
-    [query, toast],
+    [query, toast, ids],
   )
 
   function clearFilters() {
@@ -147,7 +169,7 @@ export default function ResultList({ results, query }: { results: SearchResult[]
 
   if (results.length === 0) return null
 
-  const filtersActive = titleFilter || indexerFilter !== 'all' || formatFilter !== 'all' || minSeeders || maxSizeGb
+  const filtersActive = titleFilter || effIndexer !== 'all' || effFormat !== 'all' || minSeeders || maxSizeGb
 
   return (
     <>
@@ -164,7 +186,7 @@ export default function ResultList({ results, query }: { results: SearchResult[]
           </label>
           <label>
             <span className="muted">Indexer</span>
-            <select value={indexerFilter} onChange={(e) => setIndexerFilter(e.target.value)}>
+            <select value={indexers.includes(indexerFilter) ? indexerFilter : 'all'} onChange={(e) => setIndexerFilter(e.target.value)}>
               <option value="all">All indexers</option>
               {indexers.map((i) => (
                 <option key={i} value={i}>
@@ -176,7 +198,7 @@ export default function ResultList({ results, query }: { results: SearchResult[]
           {formats.length > 0 && (
             <label>
               <span className="muted">Format</span>
-              <select value={formatFilter} onChange={(e) => setFormatFilter(e.target.value)}>
+              <select value={formats.includes(formatFilter) ? formatFilter : 'all'} onChange={(e) => setFormatFilter(e.target.value)}>
                 <option value="all">All formats</option>
                 {formats.map((f) => (
                   <option key={f} value={f}>
@@ -219,7 +241,7 @@ export default function ResultList({ results, query }: { results: SearchResult[]
 
       <ul className="list">
         {filtered.slice(0, visibleCount).map((r) => {
-          const key = resultKey(r)
+          const key = String(ids.get(r))
           return (
             <ResultRow
               key={key}
