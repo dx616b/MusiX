@@ -58,3 +58,36 @@ func TestSyncUsesInfoHashNotStoredTransmissionID(t *testing.T) {
 		t.Fatalf("row took progress from the wrong torrent: %v%% %s", got.PercentDone, got.Status)
 	}
 }
+
+func TestLegacyRowsWithoutHashAreHealedOrReportedGone(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"result": "success",
+			"arguments": map[string]interface{}{"torrents": []interface{}{
+				map[string]interface{}{"id": 5, "name": "Dune series - Frank Herbert EPUB MOBI", "hashString": "3333333333333333333333333333333333333333", "percentDone": 1.0, "status": 6},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	same, _ := st.CreateDownload("q", "Dune series Frank Herbert EPUB MOBI", "m", "", "idx", 5)
+	stale, _ := st.CreateDownload("q", "CyberLink PowerDirector Ultimate 2024", "m", "", "idx", 5)
+
+	a := &API{Store: st, Transmission: transmission.New(srv.URL, "", "")}
+	if _, ok := a.syncTransmissionProgress(context.Background()); !ok {
+		t.Fatal("sync should succeed")
+	}
+	healed, _ := st.GetDownload(same.ID)
+	if healed.InfoHash != "3333333333333333333333333333333333333333" {
+		t.Fatalf("matching row should get the hash, got %q", healed.InfoHash)
+	}
+	other, _ := st.GetDownload(stale.ID)
+	if other.InfoHash != "" {
+		t.Fatalf("unrelated row must not be linked to the torrent, got %q", other.InfoHash)
+	}
+}

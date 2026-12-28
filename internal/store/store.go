@@ -298,6 +298,12 @@ FROM downloads WHERE LOWER(info_hash) = ? ORDER BY id DESC LIMIT 1`, h)
 	return d, true, nil
 }
 
+// SetInfoHash stores a verified info hash for a row that was created without one.
+func (s *Store) SetInfoHash(id int64, infoHash string) error {
+	_, err := s.db.Exec(`UPDATE downloads SET info_hash = ? WHERE id = ?`, strings.ToLower(strings.TrimSpace(infoHash)), id)
+	return err
+}
+
 func (s *Store) DeleteDownload(id int64) (bool, error) {
 	res, err := s.db.Exec(`DELETE FROM downloads WHERE id = ?`, id)
 	if err != nil {

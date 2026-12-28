@@ -451,7 +451,7 @@ func (a *API) ListDownloads(c *fiber.Ctx) error {
 			if t.Error != 0 {
 				v.Error = t.ErrorString
 			}
-		} else if liveOK && hash != "" {
+		} else if liveOK && row.TransmissionID != 0 || liveOK && hash != "" {
 			v.Gone = true
 			if row.Status != "complete" {
 				v.Status = "missing"
@@ -492,6 +492,12 @@ func (a *API) syncTransmissionProgress(ctx context.Context) (map[string]transmis
 	if err != nil {
 		return a.liveCache, a.liveOK
 	}
+	rows, reachable := a.healMissingHashes(ctx, rows)
+	if !reachable {
+		a.liveCache, a.liveOK, a.liveFetched = nil, false, time.Now()
+		return nil, false
+	}
+
 	// Torrents are addressed by info hash: Transmission ids can change when the daemon restarts.
 	var refs []transmission.Ref
 	for _, row := range rows {
@@ -528,6 +534,74 @@ func (a *API) syncTransmissionProgress(ctx context.Context) (map[string]transmis
 	}
 	a.liveCache, a.liveOK, a.liveFetched = byID, true, time.Now()
 	return byID, true
+}
+
+// healMissingHashes gives rows created without an info hash one, when Transmission still has a
+// torrent with the stored id and a matching name. Rows that cannot be matched stay hashless and are
+// reported as gone, since they can no longer be tied to a torrent safely.
+func (a *API) healMissingHashes(ctx context.Context, rows []store.Download) ([]store.Download, bool) {
+	need := false
+	for _, r := range rows {
+		if rowHash(r) == "" && r.TransmissionID != 0 {
+			need = true
+			break
+		}
+	}
+	if !need {
+		return rows, true
+	}
+	all, err := a.Transmission.ListTorrents(ctx)
+	if err != nil {
+		return rows, false
+	}
+	byID := make(map[int]transmission.Torrent, len(all))
+	for _, t := range all {
+		byID[t.ID] = t
+	}
+	for i, r := range rows {
+		if rowHash(r) != "" || r.TransmissionID == 0 {
+			continue
+		}
+		t, ok := byID[r.TransmissionID]
+		if !ok || !namesMatch(r.Title, t.Name) {
+			continue
+		}
+		h := strings.ToLower(t.HashString)
+		if err := a.Store.SetInfoHash(r.ID, h); err == nil {
+			rows[i].InfoHash = h
+		}
+	}
+	return rows, true
+}
+
+var nonAlnum = regexp.MustCompile(`[^a-z0-9]+`)
+
+func nameTokens(s string) map[string]struct{} {
+	out := map[string]struct{}{}
+	for _, t := range nonAlnum.Split(strings.ToLower(s), -1) {
+		if len(t) >= 2 {
+			out[t] = struct{}{}
+		}
+	}
+	return out
+}
+
+// namesMatch is true when most words of the shorter name appear in the other.
+func namesMatch(a, b string) bool {
+	ta, tb := nameTokens(a), nameTokens(b)
+	if len(ta) == 0 || len(tb) == 0 {
+		return false
+	}
+	if len(ta) > len(tb) {
+		ta, tb = tb, ta
+	}
+	common := 0
+	for t := range ta {
+		if _, ok := tb[t]; ok {
+			common++
+		}
+	}
+	return float64(common)/float64(len(ta)) >= 0.7
 }
 
 func (a *API) invalidateLive() {
