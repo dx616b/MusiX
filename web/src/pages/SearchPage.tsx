@@ -15,6 +15,7 @@ export default function SearchPage() {
   const [query, setQuery] = useState(() => searchParams.get('q') ?? '')
   const [activeQuery, setActiveQuery] = useState('')
   const [musicOnly, setMusicOnly] = useState(() => searchParams.get('musicOnly') !== '0')
+  const [relevantOnly, setRelevantOnly] = useState(() => searchParams.get('relevant') !== '0')
   const [loading, setLoading] = useState(false)
   const [searched, setSearched] = useState(false)
   const [fromCache, setFromCache] = useState(false)
@@ -35,7 +36,7 @@ export default function SearchPage() {
   }, [])
 
   const executeSearch = useCallback(
-    async (q: string, musicMode: boolean) => {
+    async (q: string, musicMode: boolean, relevant: boolean) => {
       const trimmed = q.trim()
       if (!trimmed) return
       abortRef.current?.abort()
@@ -47,7 +48,7 @@ export default function SearchPage() {
       setMissing([])
       setActiveQuery(trimmed)
       try {
-        const data = await search(trimmed, musicMode, ctrl.signal)
+        const data = await search(trimmed, musicMode, ctrl.signal, relevant)
         setResults(data.results ?? [])
         setMissing([...(data.pendingIndexers ?? []), ...(data.failedIndexers ?? [])])
         setSearched(true)
@@ -65,7 +66,7 @@ export default function SearchPage() {
   )
 
   const loadCached = useCallback(
-    async (q: string, musicMode: boolean) => {
+    async (q: string, musicMode: boolean, relevant: boolean) => {
       abortRef.current?.abort()
       const ctrl = new AbortController()
       abortRef.current = ctrl
@@ -81,7 +82,7 @@ export default function SearchPage() {
         setLoading(false)
       } catch (err) {
         if (isAbortError(err)) return
-        void executeSearch(q, musicMode)
+        void executeSearch(q, musicMode, relevant)
       }
     },
     [executeSearch],
@@ -96,12 +97,14 @@ export default function SearchPage() {
   useEffect(() => {
     const q = searchParams.get('q')?.trim() ?? ''
     const nextMusicOnly = searchParams.get('musicOnly') !== '0'
+    const nextRelevant = searchParams.get('relevant') !== '0'
     setQuery(q)
     setMusicOnly(nextMusicOnly)
+    setRelevantOnly(nextRelevant)
     if (!q || q === lastRan.current) return
     lastRan.current = q
-    if (searchParams.get('cached') === '1') void loadCached(q, nextMusicOnly)
-    else void executeSearch(q, nextMusicOnly)
+    if (searchParams.get('cached') === '1') void loadCached(q, nextMusicOnly, nextRelevant)
+    else void executeSearch(q, nextMusicOnly, nextRelevant)
   }, [searchParams, executeSearch, loadCached])
 
   function onSubmit(e: FormEvent) {
@@ -109,8 +112,8 @@ export default function SearchPage() {
     const trimmed = query.trim()
     if (!trimmed) return
     lastRan.current = trimmed
-    setSearchParams({ q: trimmed, musicOnly: musicOnly ? '1' : '0' })
-    void executeSearch(trimmed, musicOnly)
+    setSearchParams({ q: trimmed, musicOnly: musicOnly ? '1' : '0', relevant: relevantOnly ? '1' : '0' })
+    void executeSearch(trimmed, musicOnly, relevantOnly)
   }
 
   return (
@@ -129,6 +132,10 @@ export default function SearchPage() {
           <input type="checkbox" checked={musicOnly} onChange={(e) => setMusicOnly(e.target.checked)} />
           Music only
         </label>
+        <label className="search-toggle" title="Hide results whose title doesn't contain your search words">
+          <input type="checkbox" checked={relevantOnly} onChange={(e) => setRelevantOnly(e.target.checked)} />
+          Relevant only
+        </label>
         <button type="submit" disabled={loading || !query.trim()}>
           {loading ? 'Searching…' : 'Search'}
         </button>
@@ -146,8 +153,8 @@ export default function SearchPage() {
               onClick={() => {
                 lastRan.current = s.query
                 setQuery(s.query)
-                setSearchParams({ q: s.query, cached: '1', musicOnly: musicOnly ? '1' : '0' })
-                void loadCached(s.query, musicOnly)
+                setSearchParams({ q: s.query, cached: '1', musicOnly: musicOnly ? '1' : '0', relevant: relevantOnly ? '1' : '0' })
+                void loadCached(s.query, musicOnly, relevantOnly)
               }}
             >
               {s.query}
@@ -172,7 +179,7 @@ export default function SearchPage() {
       {fromCache && !loading && results.length > 0 && (
         <p className="muted cache-hint">
           Showing saved results.{' '}
-          <button type="button" className="text-btn" onClick={() => void executeSearch(activeQuery, musicOnly)}>
+          <button type="button" className="text-btn" onClick={() => void executeSearch(activeQuery, musicOnly, relevantOnly)}>
             Search again
           </button>
         </p>
@@ -181,7 +188,7 @@ export default function SearchPage() {
         <p className="warn-banner" role="status">
           {missing.length} indexer{missing.length === 1 ? '' : 's'} didn’t respond in time
           <span className="muted"> ({missing.slice(0, 4).join(', ')}{missing.length > 4 ? ', …' : ''})</span>.{' '}
-          <button type="button" className="text-btn" onClick={() => void executeSearch(activeQuery, musicOnly)}>
+          <button type="button" className="text-btn" onClick={() => void executeSearch(activeQuery, musicOnly, relevantOnly)}>
             Search again
           </button>
         </p>

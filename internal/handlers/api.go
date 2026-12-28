@@ -113,7 +113,12 @@ func (a *API) SearchTorrents(c *fiber.Ctx) error {
 			musicOnly = false
 		}
 	}
-	outcome, err := a.Search.SearchDetailed(c.Context(), q, musicOnly)
+	relevantOnly := true
+	switch strings.ToLower(strings.TrimSpace(c.Query("relevant"))) {
+	case "0", "false", "no", "off":
+		relevantOnly = false
+	}
+	outcome, err := a.Search.SearchDetailed(c.Context(), q, musicOnly, relevantOnly)
 	if err != nil {
 		return fiber.NewError(fiber.StatusBadGateway, err.Error())
 	}

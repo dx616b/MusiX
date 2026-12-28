@@ -37,12 +37,16 @@ func cacheTTL() time.Duration {
 	return 5 * time.Minute
 }
 
-func cacheKey(query string, musicOnly bool) string {
+func cacheKey(query string, musicOnly, relevantOnly bool) string {
 	k := strings.ToLower(strings.Join(strings.Fields(query), " "))
+	prefix := "a"
 	if musicOnly {
-		return "m:" + k
+		prefix = "m"
 	}
-	return "a:" + k
+	if relevantOnly {
+		prefix += "r"
+	}
+	return prefix + ":" + k
 }
 
 func (c *resultCache) get(key string) (Outcome, bool) {

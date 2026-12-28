@@ -116,9 +116,10 @@ export interface SearchResponse {
   failedIndexers?: string[]
 }
 
-export function search(q: string, musicOnly = true, signal?: AbortSignal) {
+export function search(q: string, musicOnly = true, signal?: AbortSignal, relevantOnly = true) {
   const params = new URLSearchParams({ q })
   params.set('musicOnly', musicOnly ? '1' : '0')
+  params.set('relevant', relevantOnly ? '1' : '0')
   return get<SearchResponse>(`/api/search?${params}`, signal)
 }
 

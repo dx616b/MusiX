@@ -13,7 +13,9 @@ var (
 )
 
 // IsMusicRelease returns true when a torrent title looks like audio, not video.
-func IsMusicRelease(title string) bool {
+// When requireAudio is false (the source already filtered by music categories) only video-looking
+// titles are rejected, so plain "Artist - Album (2019)" releases are kept.
+func IsMusicRelease(title string, requireAudio bool) bool {
 	title = strings.TrimSpace(title)
 	if title == "" {
 		return false
@@ -21,16 +23,21 @@ func IsMusicRelease(title string) bool {
 	if videoPattern.MatchString(title) {
 		return false
 	}
+	if !requireAudio {
+		return true
+	}
 	return audioPattern.MatchString(title)
 }
 
-func FilterMusicTorrents(in []*prowlarr.Torrent) []*prowlarr.Torrent {
+// FilterMusicTorrents drops non-music titles. categorized names sources whose results are already
+// restricted to music categories.
+func FilterMusicTorrents(in []*prowlarr.Torrent, categorized map[string]bool) []*prowlarr.Torrent {
 	out := make([]*prowlarr.Torrent, 0, len(in))
 	for _, t := range in {
 		if t == nil {
 			continue
 		}
-		if IsMusicRelease(t.Title) {
+		if IsMusicRelease(t.Title, !categorized[t.Source]) {
 			out = append(out, t)
 		}
 	}

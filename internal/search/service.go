@@ -57,23 +57,24 @@ type Outcome struct {
 func (o Outcome) Partial() bool { return len(o.Pending)+len(o.Failed) > 0 }
 
 func (s *Service) Search(ctx context.Context, query string, musicOnly bool) ([]Result, error) {
-	o, err := s.SearchDetailed(ctx, query, musicOnly)
+	o, err := s.SearchDetailed(ctx, query, musicOnly, true)
 	return o.Results, err
 }
 
 // SearchDetailed is Search plus the names of indexers that were slow or failed.
-func (s *Service) SearchDetailed(ctx context.Context, query string, musicOnly bool) (Outcome, error) {
+// With relevantOnly, titles that do not contain every meaningful word of the query are dropped.
+func (s *Service) SearchDetailed(ctx context.Context, query string, musicOnly, relevantOnly bool) (Outcome, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return Outcome{}, nil
 	}
 
-	return s.cache.do(cacheKey(query, musicOnly), cacheTTL(), func() (Outcome, error) {
-		return s.search(ctx, query, musicOnly)
+	return s.cache.do(cacheKey(query, musicOnly, relevantOnly), cacheTTL(), func() (Outcome, error) {
+		return s.search(ctx, query, musicOnly, relevantOnly)
 	})
 }
 
-func (s *Service) search(ctx context.Context, query string, musicOnly bool) (Outcome, error) {
+func (s *Service) search(ctx context.Context, query string, musicOnly, relevantOnly bool) (Outcome, error) {
 	var (
 		mu      sync.Mutex
 		pending []string
@@ -112,6 +113,11 @@ func (s *Service) search(ctx context.Context, query string, musicOnly bool) (Out
 			if len(ts) == 0 {
 				return
 			}
+			for _, t := range ts {
+				if t != nil {
+					t.Source = source
+				}
+			}
 			mu.Lock()
 			merged = append(merged, ts...)
 			mu.Unlock()
@@ -131,8 +137,25 @@ func (s *Service) search(ctx context.Context, query string, musicOnly bool) (Out
 	wg.Wait()
 
 	filtered := merged
+	if relevantOnly {
+		m := newTitleMatcher(query)
+		kept := make([]*prowlarr.Torrent, 0, len(filtered))
+		for _, t := range filtered {
+			if t != nil && m.Matches(t.Title) {
+				kept = append(kept, t)
+			}
+		}
+		if dropped := len(filtered) - len(kept); dropped > 0 {
+			log.Debugf("search '%s': dropped %d unrelated results", query, dropped)
+		}
+		filtered = kept
+	}
 	if musicOnly {
-		filtered = FilterMusicTorrents(merged)
+		categorized := map[string]bool{
+			"prowlarr": s.Prowlarr != nil && len(s.Prowlarr.MusicCategories()) > 0,
+			"jackett":  s.Jackett != nil && len(s.Jackett.MusicCategories()) > 0,
+		}
+		filtered = FilterMusicTorrents(filtered, categorized)
 	}
 	sort.SliceStable(filtered, func(i, j int) bool {
 		if filtered[i].Seeders != filtered[j].Seeders {

@@ -64,6 +64,14 @@ type Prowlarr struct {
 	idxFetched time.Time
 }
 
+// MusicCategories returns the configured music category codes.
+func (j *Prowlarr) MusicCategories() []string {
+	if j == nil {
+		return nil
+	}
+	return append([]string(nil), j.musicCategories...)
+}
+
 func normalizeCategories(categories []string) []string {
 	seen := make(map[string]struct{}, len(categories))
 	out := make([]string, 0, len(categories))

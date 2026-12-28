@@ -50,6 +50,9 @@ type Torrent struct {
 	PublishDate time.Time `json:"publishDate,omitempty"`
 	// AgeHours is hours since PublishDate (Prowlarr computes it). Used when PublishDate is missing.
 	AgeHours float64 `json:"ageHours,omitempty"`
+
+	// Source is the backend that returned this torrent ("prowlarr" or "jackett"); set by the search service.
+	Source string `json:"-"`
 }
 
 type RSSItem struct {
