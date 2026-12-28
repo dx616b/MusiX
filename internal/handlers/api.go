@@ -75,6 +75,7 @@ func (a *API) Register(app fiber.Router) {
 	api.Get("/torrent/stream", a.TorrentStream)
 	api.Get("/downloads", a.ListDownloads)
 	api.Post("/downloads", a.CreateDownload)
+	api.Get("/downloads/:id/files", a.DownloadFiles)
 	api.Post("/downloads/:id/pause", a.PauseDownload)
 	api.Post("/downloads/:id/resume", a.ResumeDownload)
 	api.Delete("/downloads/:id", a.RemoveDownload)
@@ -519,6 +520,22 @@ func (a *API) downloadForAction(c *fiber.Ctx) (*store.Download, error) {
 		return nil, fiber.NewError(fiber.StatusNotFound, "download not found")
 	}
 	return row, nil
+}
+
+// DownloadFiles lists a download's files with progress, read live from Transmission.
+func (a *API) DownloadFiles(c *fiber.Ctx) error {
+	row, err := a.downloadForAction(c)
+	if err != nil {
+		return err
+	}
+	if row.TransmissionID == 0 {
+		return c.JSON(fiber.Map{"files": []transmission.TorrentFile{}})
+	}
+	files, err := a.Transmission.Files(c.Context(), row.TransmissionID)
+	if err != nil {
+		return fiber.NewError(fiber.StatusBadGateway, err.Error())
+	}
+	return c.JSON(fiber.Map{"files": files})
 }
 
 func (a *API) PauseDownload(c *fiber.Ctx) error {

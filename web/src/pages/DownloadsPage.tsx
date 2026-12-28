@@ -1,16 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import SearchQueryLink from '../components/SearchQueryLink'
 import {
   formatBytes,
   formatEta,
   formatSpeed,
   formatWhen,
+  isAbortError,
+  listDownloadFiles,
   listDownloads,
   pauseDownload,
   removeDownload,
   resumeDownload,
   type Download,
+  type DownloadFile,
 } from '../api'
 import { useUi } from '../ui/UiProvider'
 
@@ -24,19 +27,111 @@ function bucketOf(d: Download): Bucket {
   return 'active'
 }
 
+function statusLabel(d: Download) {
+  switch (d.status) {
+    case 'missing':
+      return 'Missing'
+    case 'preparing':
+      return 'Preparing…'
+    case 'paused':
+      return 'Paused'
+    case 'error':
+      return 'Error'
+    case 'complete':
+      return 'Complete'
+  }
+  return bucketOf(d) === 'done' ? 'Complete' : `${formatSpeed(d.rateDownload)} · ETA ${formatEta(d.eta)}`
+}
+
+function ProgressBar({ d }: { d: Download }) {
+  return (
+    <div
+      className={`progress-track${d.status === 'paused' ? ' is-paused' : ''}${d.error || d.status === 'error' || d.status === 'missing' ? ' is-error' : ''}`}
+      role="progressbar"
+      aria-label={`${d.title} progress`}
+      aria-valuenow={Math.round(d.percentDone)}
+      aria-valuemin={0}
+      aria-valuemax={100}
+    >
+      <div className="progress-fill" style={{ width: `${Math.min(100, Math.max(0, d.percentDone))}%` }} />
+    </div>
+  )
+}
+
+function FilesPanel({ id, live }: { id: number; live: boolean }) {
+  const [files, setFiles] = useState<DownloadFile[] | null>(null)
+  const [err, setErr] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!live) {
+      setFiles(null)
+      return
+    }
+    const ctrl = new AbortController()
+    let timer: number | undefined
+    const load = async () => {
+      try {
+        const res = await listDownloadFiles(id, ctrl.signal)
+        setFiles(res.files)
+        setErr(null)
+      } catch (e) {
+        if (isAbortError(e)) return
+        setErr(e instanceof Error ? e.message : 'Failed to load files')
+      }
+      if (!ctrl.signal.aborted) timer = window.setTimeout(() => !document.hidden && void load(), 5000)
+    }
+    setFiles(null)
+    void load()
+    return () => {
+      ctrl.abort()
+      window.clearTimeout(timer)
+    }
+  }, [id, live])
+
+  if (!live) return <p className="muted">File list is only available while the torrent is in Transmission.</p>
+  if (err && !files) return <p className="error">{err}</p>
+  if (!files) return <p className="muted">Loading files…</p>
+  if (files.length === 0) return <p className="muted">No file list yet (waiting for metadata).</p>
+
+  return (
+    <ul className="list file-progress-list">
+      {files.map((f) => {
+        const pct = f.length > 0 ? Math.min(100, (f.bytesCompleted / f.length) * 100) : 0
+        return (
+          <li key={f.name} className={`file-progress${f.wanted ? '' : ' is-skipped'}`}>
+            <span className="file-path">{f.name}</span>
+            <span className="muted file-progress-meta">
+              {f.wanted ? `${pct.toFixed(0)}% · ${formatBytes(f.length)}` : `Skipped · ${formatBytes(f.length)}`}
+            </span>
+            {f.wanted && (
+              <div className="progress-track file-progress-bar" aria-hidden="true">
+                <div className="progress-fill" style={{ width: `${pct}%` }} />
+              </div>
+            )}
+          </li>
+        )
+      })}
+    </ul>
+  )
+}
+
 const FAST_MS = 2000
 const SLOW_MS = 10000
 
 export default function DownloadsPage() {
   const { toast, confirm, confirmWithOption } = useUi()
+  const [searchParams, setSearchParams] = useSearchParams()
   const [rows, setRows] = useState<Download[]>([])
   const [error, setError] = useState<string | null>(null)
   const [loaded, setLoaded] = useState(false)
   const [filterText, setFilterText] = useState('')
   const [filter, setFilter] = useState<Filter>('all')
-  const [busyId, setBusyId] = useState<number | null>(null)
+  const [busy, setBusy] = useState(false)
   const timer = useRef<number | undefined>(undefined)
   const seen = useRef<Map<number, string>>(new Map())
+
+  const selectedId = Number(searchParams.get('id')) || 0
+  const selected = rows.find((d) => d.id === selectedId) ?? null
 
   const refresh = useCallback(async () => {
     try {
@@ -95,21 +190,21 @@ export default function DownloadsPage() {
     return c
   }, [rows])
 
-  const groups = useMemo(() => {
+  const visible = useMemo(() => {
     const text = filterText.trim().toLowerCase()
-    const match = (d: Download) =>
-      (filter === 'all' || bucketOf(d) === filter) &&
-      (!text || `${d.title} ${d.query ?? ''} ${d.indexer ?? ''}`.toLowerCase().includes(text))
-    const list = rows.filter(match)
-    return [
-      { key: 'problem' as const, label: 'Needs attention', items: list.filter((d) => bucketOf(d) === 'problem') },
-      { key: 'active' as const, label: 'In progress', items: list.filter((d) => bucketOf(d) === 'active') },
-      { key: 'done' as const, label: 'Finished', items: list.filter((d) => bucketOf(d) === 'done') },
-    ].filter((g) => g.items.length > 0)
+    return rows.filter(
+      (d) =>
+        (filter === 'all' || bucketOf(d) === filter) &&
+        (!text || `${d.title} ${d.query ?? ''} ${d.indexer ?? ''}`.toLowerCase().includes(text)),
+    )
   }, [rows, filter, filterText])
 
-  async function act(d: Download, fn: () => Promise<unknown>, okMsg: string) {
-    setBusyId(d.id)
+  function select(id: number | null) {
+    setSearchParams(id ? { id: String(id) } : {}, { replace: true })
+  }
+
+  async function act(fn: () => Promise<unknown>, okMsg: string) {
+    setBusy(true)
     try {
       await fn()
       toast(okMsg, 'success')
@@ -117,7 +212,7 @@ export default function DownloadsPage() {
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Action failed', 'error')
     } finally {
-      setBusyId(null)
+      setBusy(false)
     }
   }
 
@@ -132,7 +227,9 @@ export default function DownloadsPage() {
       confirmLabel: 'Remove',
       danger: true,
     })
-    if (ok) await act(d, () => removeDownload(d.id, checked), 'Removed')
+    if (!ok) return
+    await act(() => removeDownload(d.id, checked), 'Removed')
+    if (selectedId === d.id) select(null)
   }
 
   async function bulk(label: string, targets: Download[], fn: (d: Download) => Promise<unknown>) {
@@ -151,50 +248,26 @@ export default function DownloadsPage() {
       message: `${targets.length} finished download${targets.length === 1 ? '' : 's'} will be removed from the list. Files are kept.`,
       confirmLabel: 'Clear',
     })
-    if (ok) await bulk('Cleared', targets, (d) => removeDownload(d.id, false))
+    if (ok) {
+      await bulk('Cleared', targets, (d) => removeDownload(d.id, false))
+      if (targets.some((d) => d.id === selectedId)) select(null)
+    }
   }
 
-  const pausable = rows.filter((d) => d.live && bucketOf(d) === 'active' && d.status !== 'paused')
+  const pausable = rows.filter((d) => d.live && bucketOf(d) === 'active' && d.status !== 'paused' && d.status !== 'preparing')
   const resumable = rows.filter((d) => d.live && d.status === 'paused')
-  const finishedCount = counts.done
 
   const tabs: { id: Filter; label: string }[] = [
     { id: 'all', label: 'All' },
-    { id: 'active', label: 'In progress' },
-    { id: 'done', label: 'Finished' },
+    { id: 'active', label: 'Active' },
+    { id: 'done', label: 'Done' },
     { id: 'problem', label: 'Errors' },
   ]
 
   return (
     <div className="page">
-      <h1>Downloads</h1>
-
-      <div className="downloads-toolbar">
-        <div className="tabs" role="tablist" aria-label="Download status">
-          {tabs.map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              role="tab"
-              aria-selected={filter === t.id}
-              className={`tab${filter === t.id ? ' is-active' : ''}`}
-              onClick={() => setFilter(t.id)}
-            >
-              {t.label} <span className="tab-count">{counts[t.id]}</span>
-            </button>
-          ))}
-        </div>
-        <input
-          type="search"
-          className="downloads-filter"
-          value={filterText}
-          onChange={(e) => setFilterText(e.target.value)}
-          placeholder="Filter by title, search or indexer…"
-          aria-label="Filter downloads"
-        />
-      </div>
-
-      {(pausable.length > 0 || resumable.length > 0 || finishedCount > 0) && (
+      <div className="page-head">
+        <h1>Downloads</h1>
         <div className="bulk-actions">
           {pausable.length > 0 && (
             <button type="button" className="btn-secondary" onClick={() => void bulk('Paused', pausable, (d) => pauseDownload(d.id))}>
@@ -206,92 +279,19 @@ export default function DownloadsPage() {
               Resume all ({resumable.length})
             </button>
           )}
-          {finishedCount > 0 && (
-            <button type="button" className="btn-secondary" onClick={() => void clearFinished()}>
-              Clear finished ({finishedCount})
-            </button>
-          )}
-          {'Notification' in window && Notification.permission === 'default' && (
-            <button type="button" className="text-btn" onClick={() => void Notification.requestPermission()}>
-              Enable completion notifications
+          {counts.done > 0 && (
+            <button type="button" className="btn-link danger" onClick={() => void clearFinished()}>
+              Clear finished ({counts.done})
             </button>
           )}
         </div>
-      )}
+      </div>
 
       {error && (
         <p className="error" role="alert">
           {error}
         </p>
       )}
-
-      {groups.map((g) => (
-        <section key={g.key} className="download-group">
-          <h2 className="group-title">
-            {g.label} <span className="muted">({g.items.length})</span>
-          </h2>
-          <ul className="list">
-            {g.items.map((d) => {
-              const paused = d.status === 'paused'
-              const finished = bucketOf(d) === 'done'
-              return (
-                <li key={d.id} className="row download-row">
-                  <div className="result-meta">
-                    <strong>{d.title}</strong>
-                    {d.query && (
-                      <span className="muted">
-                        From search: <SearchQueryLink query={d.query} />
-                      </span>
-                    )}
-                    <div
-                      className={`progress-track${paused ? ' is-paused' : ''}${d.error ? ' is-error' : ''}`}
-                      role="progressbar"
-                      aria-label={`${d.title} progress`}
-                      aria-valuenow={Math.round(d.percentDone)}
-                      aria-valuemin={0}
-                      aria-valuemax={100}
-                    >
-                      <div className="progress-fill" style={{ width: `${Math.min(100, Math.max(0, d.percentDone))}%` }} />
-                    </div>
-                    <span className="muted download-stats">
-                      {d.percentDone.toFixed(1)}%
-                      {d.sizeWhenDone ? ` of ${formatBytes(d.sizeWhenDone)}` : ''}
-                      {' · '}
-                      {d.status === 'missing' ? 'Missing' : d.status === 'preparing' ? 'Preparing: fetching file list…' : paused ? 'Paused' : finished ? 'Complete' : `${formatSpeed(d.rateDownload)} · ETA ${formatEta(d.eta)}`}
-                      {d.peersConnected ? ` · ${d.peersConnected} peers` : ''}
-                      {d.indexer ? ` · ${d.indexer}` : ''}
-                    </span>
-                    {d.error && <span className="error">{d.error}</span>}
-                    {d.status === 'missing' && (
-                      <span className="error">Missing from Transmission (removed there?). Last update {formatWhen(d.updatedAt)}.</span>
-                    )}
-                  </div>
-                  <div className="row-actions">
-                    {d.live && d.status === 'error' && (
-                      <button type="button" className="btn-secondary" disabled={busyId === d.id} onClick={() => void act(d, () => resumeDownload(d.id), 'Retrying')}>
-                        Retry
-                      </button>
-                    )}
-                    {d.live && !finished && d.status !== 'error' &&
-                      (paused ? (
-                        <button type="button" className="btn-secondary" disabled={busyId === d.id} onClick={() => void act(d, () => resumeDownload(d.id), 'Resumed')}>
-                          Resume
-                        </button>
-                      ) : (
-                        <button type="button" className="btn-secondary" disabled={busyId === d.id} onClick={() => void act(d, () => pauseDownload(d.id), 'Paused')}>
-                          Pause
-                        </button>
-                      ))}
-                    <button type="button" className="btn-secondary" disabled={busyId === d.id} onClick={() => void onRemove(d)}>
-                      {d.status === 'missing' ? 'Clear' : 'Remove'}
-                    </button>
-                  </div>
-                </li>
-              )
-            })}
-          </ul>
-        </section>
-      ))}
 
       {loaded && rows.length === 0 && !error && (
         <div className="empty-state">
@@ -301,7 +301,117 @@ export default function DownloadsPage() {
           </p>
         </div>
       )}
-      {rows.length > 0 && groups.length === 0 && <p className="muted">No downloads match your filters.</p>}
+
+      {rows.length > 0 && (
+        <div className="split">
+          <aside className="split-list">
+            <div className="tabs tabs-compact" role="tablist" aria-label="Download status">
+              {tabs.map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={filter === t.id}
+                  className={`tab${filter === t.id ? ' is-active' : ''}`}
+                  onClick={() => setFilter(t.id)}
+                >
+                  {t.label} <span className="tab-count">{counts[t.id]}</span>
+                </button>
+              ))}
+            </div>
+            <input
+              type="search"
+              className="split-filter"
+              placeholder="Filter downloads…"
+              aria-label="Filter downloads"
+              value={filterText}
+              onChange={(e) => setFilterText(e.target.value)}
+            />
+            <ul className="list">
+              {visible.map((d) => (
+                <li key={d.id} className={`history-item${d.id === selectedId ? ' is-selected' : ''}`}>
+                  <button
+                    type="button"
+                    className="history-item-main"
+                    onClick={() => select(d.id)}
+                    aria-current={d.id === selectedId}
+                  >
+                    <strong title={d.title}>{d.title}</strong>
+                    <ProgressBar d={d} />
+                    <span className="muted">
+                      {d.percentDone.toFixed(0)}% · {statusLabel(d)}
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+            {visible.length === 0 && <p className="muted">No downloads match.</p>}
+          </aside>
+
+          <section className="split-detail">
+            {!selected && <p className="muted">Select a download to see details and files.</p>}
+            {selected && (
+              <>
+                <div className="cached-results-header">
+                  <h2>{selected.title}</h2>
+                </div>
+                <ProgressBar d={selected} />
+                <p className="muted download-stats">
+                  {selected.percentDone.toFixed(1)}%
+                  {selected.sizeWhenDone ? ` of ${formatBytes(selected.sizeWhenDone)}` : ''} · {statusLabel(selected)}
+                </p>
+                {selected.error && <p className="error">{selected.error}</p>}
+                {selected.status === 'missing' && (
+                  <p className="error">Missing from Transmission (removed there?). Last update {formatWhen(selected.updatedAt)}.</p>
+                )}
+
+                <div className="row-actions detail-actions">
+                  {selected.live && selected.status === 'error' && (
+                    <button type="button" disabled={busy} onClick={() => void act(() => resumeDownload(selected.id), 'Retrying')}>
+                      Retry
+                    </button>
+                  )}
+                  {selected.live && bucketOf(selected) !== 'done' && selected.status !== 'error' && selected.status !== 'preparing' &&
+                    (selected.status === 'paused' ? (
+                      <button type="button" disabled={busy} onClick={() => void act(() => resumeDownload(selected.id), 'Resumed')}>
+                        Resume
+                      </button>
+                    ) : (
+                      <button type="button" className="btn-secondary" disabled={busy} onClick={() => void act(() => pauseDownload(selected.id), 'Paused')}>
+                        Pause
+                      </button>
+                    ))}
+                  <button type="button" className="btn-secondary" disabled={busy} onClick={() => void onRemove(selected)}>
+                    {selected.status === 'missing' ? 'Clear' : 'Remove'}
+                  </button>
+                </div>
+
+                <dl className="detail-grid">
+                  <dt>Indexer</dt>
+                  <dd>{selected.indexer || '—'}</dd>
+                  {selected.query && (
+                    <>
+                      <dt>From search</dt>
+                      <dd>
+                        <SearchQueryLink query={selected.query} />
+                      </dd>
+                    </>
+                  )}
+                  <dt>Peers</dt>
+                  <dd>{selected.peersConnected ?? 0}</dd>
+                  <dt>Added</dt>
+                  <dd>{formatWhen(selected.createdAt)}</dd>
+                  <dt>Updated</dt>
+                  <dd>{formatWhen(selected.updatedAt)}</dd>
+                </dl>
+
+                <h3 className="group-title">Files</h3>
+                <FilesPanel id={selected.id} live={!!selected.live} />
+              </>
+            )}
+          </section>
+        </div>
+      )}
     </div>
   )
 }

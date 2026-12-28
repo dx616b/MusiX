@@ -150,6 +150,56 @@ func (c *Client) torrentAction(ctx context.Context, method string, id int, extra
 	return err
 }
 
+// TorrentFile is one file in a torrent with its download progress.
+type TorrentFile struct {
+	Name           string `json:"name"`
+	Length         int64  `json:"length"`
+	BytesCompleted int64  `json:"bytesCompleted"`
+	Wanted         bool   `json:"wanted"`
+}
+
+// Files lists a torrent's files with per-file progress.
+func (c *Client) Files(ctx context.Context, id int) ([]TorrentFile, error) {
+	resp, err := c.rpc(ctx, map[string]interface{}{
+		"method": "torrent-get",
+		"arguments": map[string]interface{}{
+			"ids":    []int{id},
+			"fields": []string{"id", "files", "fileStats"},
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	torrents, _ := resp.Arguments["torrents"].([]interface{})
+	if len(torrents) == 0 {
+		return nil, fmt.Errorf("torrent %d not found", id)
+	}
+	t, _ := torrents[0].(map[string]interface{})
+	files, _ := t["files"].([]interface{})
+	stats, _ := t["fileStats"].([]interface{})
+	out := make([]TorrentFile, 0, len(files))
+	for i, raw := range files {
+		f, _ := raw.(map[string]interface{})
+		tf := TorrentFile{Wanted: true}
+		tf.Name, _ = f["name"].(string)
+		if v, ok := f["length"].(float64); ok {
+			tf.Length = int64(v)
+		}
+		if v, ok := f["bytesCompleted"].(float64); ok {
+			tf.BytesCompleted = int64(v)
+		}
+		if i < len(stats) {
+			if st, ok := stats[i].(map[string]interface{}); ok {
+				if w, ok := st["wanted"].(bool); ok {
+					tf.Wanted = w
+				}
+			}
+		}
+		out = append(out, tf)
+	}
+	return out, nil
+}
+
 // FileCount returns how many files the torrent has; 0 while metadata is still being fetched.
 func (c *Client) FileCount(ctx context.Context, id int) (int, error) {
 	resp, err := c.rpc(ctx, map[string]interface{}{

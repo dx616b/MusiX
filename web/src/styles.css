@@ -355,3 +355,18 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 
 .preview-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 0 0 0.75rem; }
 .file-check { margin-top: 0.25rem; flex-shrink: 0; width: 1.1rem; height: 1.1rem; }
+
+.tabs-compact { margin-bottom: 0.5rem; }
+.tabs-compact .tab { padding: 0.3rem 0.55rem; font-size: 0.85rem; }
+.history-item-main .progress-track { width: 100%; max-width: none; height: 4px; }
+.detail-actions { margin: 0.75rem 0; flex-wrap: wrap; }
+.detail-grid {
+  display: grid; grid-template-columns: max-content 1fr; gap: 0.3rem 1rem; margin: 0.75rem 0 1rem;
+  font-size: 0.9rem;
+}
+.detail-grid dt { color: var(--muted); }
+.detail-grid dd { margin: 0; word-break: break-word; }
+.file-progress { padding: 0.45rem 0; border-bottom: 1px solid var(--border); display: grid; gap: 0.2rem; }
+.file-progress.is-skipped { opacity: 0.55; }
+.file-progress-meta { font-size: 0.8rem; }
+.file-progress-bar { height: 4px; max-width: none; }

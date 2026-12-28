@@ -157,6 +157,17 @@ export function listDownloads() {
   return get<{ downloads: Download[] }>('/api/downloads')
 }
 
+export interface DownloadFile {
+  name: string
+  length: number
+  bytesCompleted: number
+  wanted: boolean
+}
+
+export function listDownloadFiles(id: number, signal?: AbortSignal) {
+  return get<{ files: DownloadFile[] }>(`/api/downloads/${id}/files`, signal)
+}
+
 export function pauseDownload(id: number) {
   return post<{ ok: boolean }>(`/api/downloads/${id}/pause`, {})
 }
