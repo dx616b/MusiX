@@ -27,10 +27,10 @@ type API struct {
 	prowlarrRef  **prowlarr.Prowlarr
 	Settings     *settings.Manager
 
-	preparing sync.Map // transmission id -> struct{}: paused while files are being selected
+	preparing sync.Map // info hash -> struct{}: paused while files are being selected
 
 	liveMu      sync.Mutex
-	liveCache   map[int]transmission.Torrent
+	liveCache   map[string]transmission.Torrent
 	liveOK      bool
 	liveFetched time.Time
 }
@@ -38,6 +38,26 @@ type API struct {
 const liveCacheTTL = 1500 * time.Millisecond
 
 var btihRe = regexp.MustCompile(`(?i)btih:([a-f0-9]{40}|[a-z2-7]{32})`)
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// rowHash returns the row's validated lowercase info hash, or "" when it cannot be used to address Transmission.
+func rowHash(row store.Download) string {
+	h := strings.ToLower(strings.TrimSpace(row.InfoHash))
+	if len(h) == 40 && btihHex.MatchString(h) {
+		return h
+	}
+	return ""
+}
+
+var btihHex = regexp.MustCompile(`^[a-f0-9]{40}$`)
 
 func infoHashOf(infoHash, magnet string) string {
 	if h := strings.ToLower(strings.TrimSpace(infoHash)); h != "" {
@@ -291,15 +311,16 @@ func toStoredResults(in []search.Result) []store.SearchResult {
 
 // selectFilesWhenReady waits for torrent metadata, keeps only the chosen files, then starts the torrent.
 // If metadata never arrives the torrent stays paused so the user can decide, instead of downloading everything.
-func (a *API) selectFilesWhenReady(txID int, wanted []int) {
-	defer a.preparing.Delete(txID)
+func (a *API) selectFilesWhenReady(hash string, wanted []int) {
+	defer a.preparing.Delete(hash)
+	txID := hash
 	deadline := time.Now().Add(3 * time.Minute)
 	for time.Now().Before(deadline) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		n, err := a.Transmission.FileCount(ctx, txID)
 		cancel()
 		if err != nil {
-			log.Warnf("downloads: file selection for torrent %d: %v", txID, err)
+			log.Warnf("downloads: file selection for torrent %s: %v", txID, err)
 			return
 		}
 		if n > 0 {
@@ -321,22 +342,22 @@ func (a *API) selectFilesWhenReady(txID int, wanted []int) {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			if len(w) == 0 {
-				log.Warnf("downloads: torrent %d: no selected file index is valid (files=%d); leaving paused", txID, n)
+				log.Warnf("downloads: torrent %s: no selected file index is valid (files=%d); leaving paused", txID, n)
 				return
 			}
 			if err := a.Transmission.SetWantedFiles(ctx, txID, w, u); err != nil {
-				log.Warnf("downloads: set wanted files on torrent %d: %v", txID, err)
+				log.Warnf("downloads: set wanted files on torrent %s: %v", txID, err)
 				return
 			}
 			if err := a.Transmission.Resume(ctx, txID); err != nil {
-				log.Warnf("downloads: start torrent %d: %v", txID, err)
+				log.Warnf("downloads: start torrent %s: %v", txID, err)
 			}
 			a.invalidateLive()
 			return
 		}
 		time.Sleep(time.Second)
 	}
-	log.Warnf("downloads: torrent %d metadata not available after 3m; left paused", txID)
+	log.Warnf("downloads: torrent %s metadata not available after 3m; left paused", txID)
 }
 
 type createDownloadBody struct {
@@ -376,16 +397,16 @@ func (a *API) CreateDownload(c *fiber.Ctx) error {
 		return fiber.NewError(fiber.StatusBadRequest, err.Error())
 	}
 	selective := len(body.Files) > 0 && (body.FileCount == 0 || len(body.Files) < body.FileCount)
-	txID, err := a.Transmission.AddMagnetPaused(c.Context(), magnet, selective)
+	txID, txHash, err := a.Transmission.AddMagnetPaused(c.Context(), magnet, selective)
 	if err != nil {
 		return fiber.NewError(fiber.StatusBadGateway, err.Error())
 	}
 	if selective {
 		body.Title = fmt.Sprintf("%s [%d of %d files]", body.Title, len(body.Files), body.FileCount)
-		a.preparing.Store(txID, struct{}{})
-		go a.selectFilesWhenReady(txID, body.Files)
+		a.preparing.Store(txHash, struct{}{})
+		go a.selectFilesWhenReady(txHash, body.Files)
 	}
-	row, err := a.Store.CreateDownload(body.Query, body.Title, magnet, infoHashOf(body.InfoHash, magnet), body.Indexer, txID)
+	row, err := a.Store.CreateDownload(body.Query, body.Title, magnet, firstNonEmpty(txHash, infoHashOf(body.InfoHash, magnet)), body.Indexer, txID)
 	if err != nil {
 		return fiber.NewError(fiber.StatusInternalServerError, err.Error())
 	}
@@ -414,9 +435,10 @@ func (a *API) ListDownloads(c *fiber.Ctx) error {
 	out := make([]downloadView, 0, len(rows))
 	for _, row := range rows {
 		v := downloadView{Download: row, ETA: -1}
-		if t, ok := live[row.TransmissionID]; ok && row.TransmissionID != 0 {
+		hash := rowHash(row)
+		if t, ok := live[hash]; ok && hash != "" {
 			v.Live = true
-			if _, prep := a.preparing.Load(row.TransmissionID); prep {
+			if _, prep := a.preparing.Load(hash); prep {
 				v.Status = "preparing"
 			}
 			v.SizeWhenDone = t.SizeWhenDone
@@ -427,7 +449,7 @@ func (a *API) ListDownloads(c *fiber.Ctx) error {
 			if t.Error != 0 {
 				v.Error = t.ErrorString
 			}
-		} else if liveOK && row.TransmissionID != 0 && row.Status != "complete" {
+		} else if liveOK && hash != "" && row.Status != "complete" {
 			v.Status = "missing"
 		}
 		out = append(out, v)
@@ -451,7 +473,7 @@ func downloadStatus(t transmission.Torrent) string {
 // syncTransmissionProgress refreshes stored progress and returns live torrents keyed by Transmission id.
 // ok is false when Transmission is not configured or unreachable. Results are cached briefly so many
 // open tabs cost one Transmission call, and only tracked torrents are requested.
-func (a *API) syncTransmissionProgress(ctx context.Context) (map[int]transmission.Torrent, bool) {
+func (a *API) syncTransmissionProgress(ctx context.Context) (map[string]transmission.Torrent, bool) {
 	if a.Transmission == nil || !a.Transmission.Configured() {
 		return nil, false
 	}
@@ -465,34 +487,36 @@ func (a *API) syncTransmissionProgress(ctx context.Context) (map[int]transmissio
 	if err != nil {
 		return a.liveCache, a.liveOK
 	}
-	var ids []int
+	// Torrents are addressed by info hash: Transmission ids can change when the daemon restarts.
+	var refs []transmission.Ref
 	for _, row := range rows {
-		if row.TransmissionID != 0 {
-			ids = append(ids, row.TransmissionID)
+		if h := rowHash(row); h != "" {
+			refs = append(refs, h)
 		}
 	}
-	byID := map[int]transmission.Torrent{}
-	if len(ids) > 0 {
-		torrents, err := a.Transmission.ListTorrentsByID(ctx, ids)
+	byID := map[string]transmission.Torrent{}
+	if len(refs) > 0 {
+		torrents, err := a.Transmission.ListTorrentsByRef(ctx, refs)
 		if err != nil {
 			a.liveCache, a.liveOK, a.liveFetched = nil, false, time.Now()
 			return nil, false
 		}
 		for _, t := range torrents {
-			byID[t.ID] = t
+			byID[strings.ToLower(t.HashString)] = t
 		}
 	}
 	for _, row := range rows {
-		t, ok := byID[row.TransmissionID]
-		if !ok || row.TransmissionID == 0 {
+		hash := rowHash(row)
+		t, ok := byID[hash]
+		if !ok || hash == "" {
 			continue
 		}
 		status := downloadStatus(t)
-		if _, prep := a.preparing.Load(row.TransmissionID); prep {
+		if _, prep := a.preparing.Load(hash); prep {
 			status = "preparing"
 		}
 		pct := t.PercentDone * 100
-		if row.Status == status && row.PercentDone == pct {
+		if row.Status == status && row.PercentDone == pct && row.TransmissionID == t.ID {
 			continue
 		}
 		_ = a.Store.UpdateProgress(row.ID, pct, status)
@@ -528,10 +552,11 @@ func (a *API) DownloadFiles(c *fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	if row.TransmissionID == 0 {
+	hash := rowHash(*row)
+	if hash == "" {
 		return c.JSON(fiber.Map{"files": []transmission.TorrentFile{}})
 	}
-	files, err := a.Transmission.Files(c.Context(), row.TransmissionID)
+	files, err := a.Transmission.Files(c.Context(), hash)
 	if err != nil {
 		return fiber.NewError(fiber.StatusBadGateway, err.Error())
 	}
@@ -543,7 +568,11 @@ func (a *API) PauseDownload(c *fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	if err := a.Transmission.Pause(c.Context(), row.TransmissionID); err != nil {
+	hash := rowHash(*row)
+	if hash == "" {
+		return fiber.NewError(fiber.StatusConflict, "this download has no info hash, so it cannot be controlled safely; remove it and queue it again")
+	}
+	if err := a.Transmission.Pause(c.Context(), hash); err != nil {
 		return fiber.NewError(fiber.StatusBadGateway, err.Error())
 	}
 	_ = a.Store.UpdateProgress(row.ID, row.PercentDone, "paused")
@@ -556,7 +585,11 @@ func (a *API) ResumeDownload(c *fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	if err := a.Transmission.Resume(c.Context(), row.TransmissionID); err != nil {
+	hash := rowHash(*row)
+	if hash == "" {
+		return fiber.NewError(fiber.StatusConflict, "this download has no info hash, so it cannot be controlled safely; remove it and queue it again")
+	}
+	if err := a.Transmission.Resume(c.Context(), hash); err != nil {
 		return fiber.NewError(fiber.StatusBadGateway, err.Error())
 	}
 	_ = a.Store.UpdateProgress(row.ID, row.PercentDone, "downloading")
@@ -570,10 +603,12 @@ func (a *API) RemoveDownload(c *fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	if row.TransmissionID != 0 {
-		if err := a.Transmission.Remove(c.Context(), row.TransmissionID, c.QueryBool("deleteData", false)); err != nil {
+	// Only addressed by info hash: a stored Transmission id may belong to a different torrent after a
+	// daemon restart, and removing that one (possibly with its files) would be destructive.
+	if hash := rowHash(*row); hash != "" {
+		if err := a.Transmission.Remove(c.Context(), hash, c.QueryBool("deleteData", false)); err != nil {
 			// Already gone from Transmission is fine; anything else should be reported.
-			if left, lerr := a.Transmission.ListTorrentsByID(c.Context(), []int{row.TransmissionID}); lerr != nil || len(left) > 0 {
+			if left, lerr := a.Transmission.ListTorrentsByRef(c.Context(), []transmission.Ref{hash}); lerr != nil || len(left) > 0 {
 				return fiber.NewError(fiber.StatusBadGateway, err.Error())
 			}
 		}

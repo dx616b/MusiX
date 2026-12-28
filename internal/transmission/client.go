@@ -34,6 +34,10 @@ type Torrent struct {
 	PeersConnected int    `json:"peersConnected"`
 }
 
+// Ref identifies a torrent: an int session id, or an info-hash string. Prefer the hash, because
+// Transmission ids are only valid for one daemon run and can point at a different torrent after a restart.
+type Ref = interface{}
+
 type rpcResponse struct {
 	Arguments map[string]interface{} `json:"arguments"`
 	Result    string                 `json:"result"`
@@ -74,11 +78,13 @@ func (c *Client) Configured() bool {
 }
 
 func (c *Client) AddMagnet(ctx context.Context, magnet string) (id int, err error) {
-	return c.AddMagnetPaused(ctx, magnet, false)
+	id, _, err = c.AddMagnetPaused(ctx, magnet, false)
+	return id, err
 }
 
 // AddMagnetPaused adds a magnet, optionally paused (used to pick files before the download starts).
-func (c *Client) AddMagnetPaused(ctx context.Context, magnet string, paused bool) (id int, err error) {
+// It returns Transmission's session id and the torrent's info hash.
+func (c *Client) AddMagnetPaused(ctx context.Context, magnet string, paused bool) (id int, hash string, err error) {
 	resp, err := c.rpc(ctx, map[string]interface{}{
 		"method": "torrent-add",
 		"arguments": map[string]interface{}{
@@ -87,25 +93,26 @@ func (c *Client) AddMagnetPaused(ctx context.Context, magnet string, paused bool
 		},
 	})
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	args := resp.Arguments
-	if v, ok := args["torrent-added"].(map[string]interface{}); ok {
-		return int(v["id"].(float64)), nil
+	for _, key := range []string{"torrent-added", "torrent-duplicate"} {
+		if v, ok := args[key].(map[string]interface{}); ok {
+			idf, _ := v["id"].(float64)
+			h, _ := v["hashString"].(string)
+			return int(idf), strings.ToLower(h), nil
+		}
 	}
-	if v, ok := args["torrent-duplicate"].(map[string]interface{}); ok {
-		return int(v["id"].(float64)), nil
-	}
-	return 0, fmt.Errorf("transmission torrent-add: no torrent id in response")
+	return 0, "", fmt.Errorf("transmission torrent-add: no torrent id in response")
 }
 
 // ListTorrents returns all torrents.
 func (c *Client) ListTorrents(ctx context.Context) ([]Torrent, error) {
-	return c.ListTorrentsByID(ctx, nil)
+	return c.ListTorrentsByRef(ctx, nil)
 }
 
-// ListTorrentsByID returns only the given torrent ids; nil ids means all torrents.
-func (c *Client) ListTorrentsByID(ctx context.Context, ids []int) ([]Torrent, error) {
+// ListTorrentsByRef returns only the given torrents; nil refs means all torrents.
+func (c *Client) ListTorrentsByRef(ctx context.Context, ids []Ref) ([]Torrent, error) {
 	args := map[string]interface{}{
 		"fields": []string{"id", "name", "status", "percentDone", "downloadDir", "hashString", "sizeWhenDone", "rateDownload", "rateUpload", "eta", "error", "errorString", "peersConnected"},
 	}
@@ -141,8 +148,8 @@ func (c *Client) Ping(ctx context.Context) (string, error) {
 	return v, nil
 }
 
-func (c *Client) torrentAction(ctx context.Context, method string, id int, extra map[string]interface{}) error {
-	args := map[string]interface{}{"ids": []int{id}}
+func (c *Client) torrentAction(ctx context.Context, method string, id Ref, extra map[string]interface{}) error {
+	args := map[string]interface{}{"ids": []Ref{id}}
 	for k, v := range extra {
 		args[k] = v
 	}
@@ -159,11 +166,11 @@ type TorrentFile struct {
 }
 
 // Files lists a torrent's files with per-file progress.
-func (c *Client) Files(ctx context.Context, id int) ([]TorrentFile, error) {
+func (c *Client) Files(ctx context.Context, id Ref) ([]TorrentFile, error) {
 	resp, err := c.rpc(ctx, map[string]interface{}{
 		"method": "torrent-get",
 		"arguments": map[string]interface{}{
-			"ids":    []int{id},
+			"ids":    []Ref{id},
 			"fields": []string{"id", "files", "fileStats"},
 		},
 	})
@@ -201,11 +208,11 @@ func (c *Client) Files(ctx context.Context, id int) ([]TorrentFile, error) {
 }
 
 // FileCount returns how many files the torrent has; 0 while metadata is still being fetched.
-func (c *Client) FileCount(ctx context.Context, id int) (int, error) {
+func (c *Client) FileCount(ctx context.Context, id Ref) (int, error) {
 	resp, err := c.rpc(ctx, map[string]interface{}{
 		"method": "torrent-get",
 		"arguments": map[string]interface{}{
-			"ids":    []int{id},
+			"ids":    []Ref{id},
 			"fields": []string{"id", "files"},
 		},
 	})
@@ -222,7 +229,7 @@ func (c *Client) FileCount(ctx context.Context, id int) (int, error) {
 }
 
 // SetWantedFiles marks only the given file indexes as wanted; every other file is skipped.
-func (c *Client) SetWantedFiles(ctx context.Context, id int, wanted, unwanted []int) error {
+func (c *Client) SetWantedFiles(ctx context.Context, id Ref, wanted, unwanted []int) error {
 	extra := map[string]interface{}{"files-wanted": wanted}
 	if len(unwanted) > 0 {
 		extra["files-unwanted"] = unwanted
@@ -230,15 +237,15 @@ func (c *Client) SetWantedFiles(ctx context.Context, id int, wanted, unwanted []
 	return c.torrentAction(ctx, "torrent-set", id, extra)
 }
 
-func (c *Client) Pause(ctx context.Context, id int) error {
+func (c *Client) Pause(ctx context.Context, id Ref) error {
 	return c.torrentAction(ctx, "torrent-stop", id, nil)
 }
 
-func (c *Client) Resume(ctx context.Context, id int) error {
+func (c *Client) Resume(ctx context.Context, id Ref) error {
 	return c.torrentAction(ctx, "torrent-start", id, nil)
 }
 
-func (c *Client) Remove(ctx context.Context, id int, deleteData bool) error {
+func (c *Client) Remove(ctx context.Context, id Ref, deleteData bool) error {
 	return c.torrentAction(ctx, "torrent-remove", id, map[string]interface{}{"delete-local-data": deleteData})
 }
 

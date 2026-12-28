@@ -43,9 +43,9 @@ func TestSelectFilesWhenReady(t *testing.T) {
 	defer srv.Close()
 
 	a := &API{Transmission: transmission.New(srv.URL, "", "")}
-	a.preparing.Store(5, struct{}{})
+	a.preparing.Store("abc", struct{}{})
 	done := make(chan struct{})
-	go func() { a.selectFilesWhenReady(5, []int{1, 3, 3, 99}); close(done) }()
+	go func() { a.selectFilesWhenReady("abc", []int{1, 3, 3, 99}); close(done) }()
 	select {
 	case <-done:
 	case <-time.After(10 * time.Second):
@@ -65,7 +65,7 @@ func TestSelectFilesWhenReady(t *testing.T) {
 	if methods[len(methods)-1] != "torrent-start" {
 		t.Fatalf("torrent must be started last, got %v", methods)
 	}
-	if _, still := a.preparing.Load(5); still {
+	if _, still := a.preparing.Load("abc"); still {
 		t.Fatal("preparing flag should be cleared")
 	}
 }
