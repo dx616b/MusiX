@@ -30,7 +30,7 @@ func TestTitleMatcherTier(t *testing.T) {
 	inOrder := m.Tier("Radiohead - Greatest Hits + OK Rarities Computer FLAC")
 	anyOrder := m.Tier("Computer OK Radiohead FLAC")
 	none := m.Tier("Radiohead - Kid A FLAC")
-	if !(phrase > inOrder && inOrder > anyOrder && anyOrder > none && none == 0) {
+	if phrase <= inOrder || inOrder <= anyOrder || anyOrder <= none || none != 0 {
 		t.Fatalf("unexpected tiers phrase=%d inOrder=%d anyOrder=%d none=%d", phrase, inOrder, anyOrder, none)
 	}
 }
