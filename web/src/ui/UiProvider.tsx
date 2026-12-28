@@ -2,11 +2,12 @@ import { createContext, ReactNode, useCallback, useContext, useEffect, useMemo, 
 
 type ToastKind = 'info' | 'success' | 'error'
 type Toast = { id: number; kind: ToastKind; text: string }
-type ConfirmOpts = { title: string; message?: string; confirmLabel?: string; danger?: boolean }
+type ConfirmOpts = { title: string; message?: string; confirmLabel?: string; danger?: boolean; optionLabel?: string }
 
 type UiApi = {
   toast: (text: string, kind?: ToastKind) => void
   confirm: (opts: ConfirmOpts) => Promise<boolean>
+  confirmWithOption: (opts: ConfirmOpts) => Promise<{ ok: boolean; checked: boolean }>
 }
 
 const UiContext = createContext<UiApi | null>(null)
@@ -19,7 +20,8 @@ export function useUi(): UiApi {
 
 export function UiProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([])
-  const [dialog, setDialog] = useState<(ConfirmOpts & { resolve: (ok: boolean) => void }) | null>(null)
+  const [dialog, setDialog] = useState<(ConfirmOpts & { resolve: (r: { ok: boolean; checked: boolean }) => void }) | null>(null)
+  const [optionChecked, setOptionChecked] = useState(false)
   const nextId = useRef(1)
 
   const toast = useCallback((text: string, kind: ToastKind = 'info') => {
@@ -28,13 +30,18 @@ export function UiProvider({ children }: { children: ReactNode }) {
     window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), kind === 'error' ? 7000 : 3500)
   }, [])
 
-  const confirm = useCallback(
-    (opts: ConfirmOpts) => new Promise<boolean>((resolve) => setDialog({ ...opts, resolve })),
+  const confirmWithOption = useCallback(
+    (opts: ConfirmOpts) =>
+      new Promise<{ ok: boolean; checked: boolean }>((resolve) => {
+        setOptionChecked(false)
+        setDialog({ ...opts, resolve })
+      }),
     [],
   )
+  const confirm = useCallback(async (opts: ConfirmOpts) => (await confirmWithOption(opts)).ok, [confirmWithOption])
 
   const close = (ok: boolean) => {
-    dialog?.resolve(ok)
+    dialog?.resolve({ ok, checked: ok && optionChecked })
     setDialog(null)
   }
 
@@ -42,7 +49,7 @@ export function UiProvider({ children }: { children: ReactNode }) {
     if (!dialog) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        dialog.resolve(false)
+        dialog.resolve({ ok: false, checked: false })
         setDialog(null)
       }
     }
@@ -50,7 +57,7 @@ export function UiProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener('keydown', onKey)
   }, [dialog])
 
-  const api = useMemo(() => ({ toast, confirm }), [toast, confirm])
+  const api = useMemo(() => ({ toast, confirm, confirmWithOption }), [toast, confirm, confirmWithOption])
 
   return (
     <UiContext.Provider value={api}>
@@ -67,6 +74,12 @@ export function UiProvider({ children }: { children: ReactNode }) {
           <div className="card confirm-dialog">
             <h2>{dialog.title}</h2>
             {dialog.message && <p className="muted">{dialog.message}</p>}
+            {dialog.optionLabel && (
+              <label className="check">
+                <input type="checkbox" checked={optionChecked} onChange={(e) => setOptionChecked(e.target.checked)} />
+                {dialog.optionLabel}
+              </label>
+            )}
             <div className="confirm-actions">
               <button type="button" className="btn-secondary" onClick={() => close(false)}>
                 Cancel

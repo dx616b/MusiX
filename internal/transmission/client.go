@@ -94,13 +94,20 @@ func (c *Client) AddMagnet(ctx context.Context, magnet string) (id int, err erro
 	return 0, fmt.Errorf("transmission torrent-add: no torrent id in response")
 }
 
+// ListTorrents returns all torrents.
 func (c *Client) ListTorrents(ctx context.Context) ([]Torrent, error) {
-	resp, err := c.rpc(ctx, map[string]interface{}{
-		"method": "torrent-get",
-		"arguments": map[string]interface{}{
-			"fields": []string{"id", "name", "status", "percentDone", "downloadDir", "hashString", "sizeWhenDone", "rateDownload", "rateUpload", "eta", "error", "errorString", "peersConnected"},
-		},
-	})
+	return c.ListTorrentsByID(ctx, nil)
+}
+
+// ListTorrentsByID returns only the given torrent ids; nil ids means all torrents.
+func (c *Client) ListTorrentsByID(ctx context.Context, ids []int) ([]Torrent, error) {
+	args := map[string]interface{}{
+		"fields": []string{"id", "name", "status", "percentDone", "downloadDir", "hashString", "sizeWhenDone", "rateDownload", "rateUpload", "eta", "error", "errorString", "peersConnected"},
+	}
+	if ids != nil {
+		args["ids"] = ids
+	}
+	resp, err := c.rpc(ctx, map[string]interface{}{"method": "torrent-get", "arguments": args})
 	if err != nil {
 		return nil, err
 	}

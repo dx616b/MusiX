@@ -19,7 +19,7 @@ type Filter = 'all' | Bucket
 
 function bucketOf(d: Download): Bucket {
   const s = d.status.toLowerCase()
-  if (s === 'error' || d.error) return 'problem'
+  if (s === 'error' || s === 'missing' || d.error) return 'problem'
   if (d.percentDone >= 100 || s === 'complete' || s.includes('seed')) return 'done'
   return 'active'
 }
@@ -28,7 +28,7 @@ const FAST_MS = 2000
 const SLOW_MS = 10000
 
 export default function DownloadsPage() {
-  const { toast, confirm } = useUi()
+  const { toast, confirm, confirmWithOption } = useUi()
   const [rows, setRows] = useState<Download[]>([])
   const [error, setError] = useState<string | null>(null)
   const [loaded, setLoaded] = useState(false)
@@ -36,20 +36,32 @@ export default function DownloadsPage() {
   const [filter, setFilter] = useState<Filter>('all')
   const [busyId, setBusyId] = useState<number | null>(null)
   const timer = useRef<number | undefined>(undefined)
+  const seen = useRef<Map<number, string>>(new Map())
 
   const refresh = useCallback(async () => {
     try {
       const data = await listDownloads()
-      setRows(data.downloads ?? [])
+      const list = data.downloads ?? []
+      for (const d of list) {
+        const prev = seen.current.get(d.id)
+        if (prev && prev !== 'complete' && d.status === 'complete') {
+          toast(`Finished: ${d.title}`, 'success')
+          if ('Notification' in window && Notification.permission === 'granted') {
+            new Notification('Download finished', { body: d.title })
+          }
+        }
+        seen.current.set(d.id, d.status)
+      }
+      setRows(list)
       setError(null)
-      return data.downloads ?? []
+      return list
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load downloads')
       return null
     } finally {
       setLoaded(true)
     }
-  }, [])
+  }, [toast])
 
   useEffect(() => {
     let stopped = false
@@ -110,14 +122,41 @@ export default function DownloadsPage() {
   }
 
   async function onRemove(d: Download) {
-    const ok = await confirm({
-      title: 'Remove download?',
-      message: `“${d.title}” will be removed from the queue. Downloaded files are kept.`,
+    const missing = d.status === 'missing'
+    const { ok, checked } = await confirmWithOption({
+      title: missing ? 'Clear missing download?' : 'Remove download?',
+      message: missing
+        ? `“${d.title}” is no longer in Transmission. It will be removed from this list.`
+        : `“${d.title}” will be removed from the queue.`,
+      optionLabel: missing ? undefined : 'Also delete downloaded files',
       confirmLabel: 'Remove',
       danger: true,
     })
-    if (ok) await act(d, () => removeDownload(d.id, false), 'Removed from queue')
+    if (ok) await act(d, () => removeDownload(d.id, checked), 'Removed')
   }
+
+  async function bulk(label: string, targets: Download[], fn: (d: Download) => Promise<unknown>) {
+    if (targets.length === 0) return
+    const res = await Promise.allSettled(targets.map(fn))
+    const failed = res.filter((r) => r.status === 'rejected').length
+    toast(failed ? `${label}: ${targets.length - failed} done, ${failed} failed` : `${label}: ${targets.length} done`, failed ? 'error' : 'success')
+    await refresh()
+  }
+
+  async function clearFinished() {
+    const targets = rows.filter((d) => bucketOf(d) === 'done')
+    if (targets.length === 0) return
+    const ok = await confirm({
+      title: 'Clear finished downloads?',
+      message: `${targets.length} finished download${targets.length === 1 ? '' : 's'} will be removed from the list. Files are kept.`,
+      confirmLabel: 'Clear',
+    })
+    if (ok) await bulk('Cleared', targets, (d) => removeDownload(d.id, false))
+  }
+
+  const pausable = rows.filter((d) => d.live && bucketOf(d) === 'active' && d.status !== 'paused')
+  const resumable = rows.filter((d) => d.live && d.status === 'paused')
+  const finishedCount = counts.done
 
   const tabs: { id: Filter; label: string }[] = [
     { id: 'all', label: 'All' },
@@ -154,6 +193,31 @@ export default function DownloadsPage() {
           aria-label="Filter downloads"
         />
       </div>
+
+      {(pausable.length > 0 || resumable.length > 0 || finishedCount > 0) && (
+        <div className="bulk-actions">
+          {pausable.length > 0 && (
+            <button type="button" className="btn-secondary" onClick={() => void bulk('Paused', pausable, (d) => pauseDownload(d.id))}>
+              Pause all ({pausable.length})
+            </button>
+          )}
+          {resumable.length > 0 && (
+            <button type="button" className="btn-secondary" onClick={() => void bulk('Resumed', resumable, (d) => resumeDownload(d.id))}>
+              Resume all ({resumable.length})
+            </button>
+          )}
+          {finishedCount > 0 && (
+            <button type="button" className="btn-secondary" onClick={() => void clearFinished()}>
+              Clear finished ({finishedCount})
+            </button>
+          )}
+          {'Notification' in window && Notification.permission === 'default' && (
+            <button type="button" className="text-btn" onClick={() => void Notification.requestPermission()}>
+              Enable completion notifications
+            </button>
+          )}
+        </div>
+      )}
 
       {error && (
         <p className="error" role="alert">
@@ -193,17 +257,22 @@ export default function DownloadsPage() {
                       {d.percentDone.toFixed(1)}%
                       {d.sizeWhenDone ? ` of ${formatBytes(d.sizeWhenDone)}` : ''}
                       {' · '}
-                      {paused ? 'Paused' : finished ? 'Complete' : `${formatSpeed(d.rateDownload)} · ETA ${formatEta(d.eta)}`}
+                      {d.status === 'missing' ? 'Missing' : paused ? 'Paused' : finished ? 'Complete' : `${formatSpeed(d.rateDownload)} · ETA ${formatEta(d.eta)}`}
                       {d.peersConnected ? ` · ${d.peersConnected} peers` : ''}
                       {d.indexer ? ` · ${d.indexer}` : ''}
                     </span>
                     {d.error && <span className="error">{d.error}</span>}
-                    {!d.live && !finished && (
-                      <span className="muted">Not reported by Transmission (removed or unreachable). Updated {formatWhen(d.updatedAt)}.</span>
+                    {d.status === 'missing' && (
+                      <span className="error">Missing from Transmission (removed there?). Last update {formatWhen(d.updatedAt)}.</span>
                     )}
                   </div>
                   <div className="row-actions">
-                    {d.live && !finished &&
+                    {d.live && d.status === 'error' && (
+                      <button type="button" className="btn-secondary" disabled={busyId === d.id} onClick={() => void act(d, () => resumeDownload(d.id), 'Retrying')}>
+                        Retry
+                      </button>
+                    )}
+                    {d.live && !finished && d.status !== 'error' &&
                       (paused ? (
                         <button type="button" className="btn-secondary" disabled={busyId === d.id} onClick={() => void act(d, () => resumeDownload(d.id), 'Resumed')}>
                           Resume
@@ -214,7 +283,7 @@ export default function DownloadsPage() {
                         </button>
                       ))}
                     <button type="button" className="btn-secondary" disabled={busyId === d.id} onClick={() => void onRemove(d)}>
-                      Remove
+                      {d.status === 'missing' ? 'Clear' : 'Remove'}
                     </button>
                   </div>
                 </li>

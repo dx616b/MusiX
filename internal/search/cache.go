@@ -9,13 +9,13 @@ import (
 )
 
 type cacheEntry struct {
-	results []Result
+	results Outcome
 	expires time.Time
 }
 
 type inflightCall struct {
 	done    chan struct{}
-	results []Result
+	results Outcome
 	err     error
 }
 
@@ -45,21 +45,21 @@ func cacheKey(query string, musicOnly bool) string {
 	return "a:" + k
 }
 
-func (c *resultCache) get(key string) ([]Result, bool) {
+func (c *resultCache) get(key string) (Outcome, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.entries[key]
 	if !ok {
-		return nil, false
+		return Outcome{}, false
 	}
 	if time.Now().After(e.expires) {
 		delete(c.entries, key)
-		return nil, false
+		return Outcome{}, false
 	}
 	return e.results, true
 }
 
-func (c *resultCache) put(key string, results []Result, ttl time.Duration) {
+func (c *resultCache) put(key string, results Outcome, ttl time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
@@ -83,11 +83,10 @@ func (c *resultCache) put(key string, results []Result, ttl time.Duration) {
 }
 
 // do returns cached results, joins an identical in-flight call, or runs fn.
-// fn reports whether its results are complete; incomplete (partial) results are not cached.
-func (c *resultCache) do(key string, ttl time.Duration, fn func() ([]Result, bool, error)) ([]Result, error) {
+// Partial outcomes (slow or failed indexers) are not cached.
+func (c *resultCache) do(key string, ttl time.Duration, fn func() (Outcome, error)) (Outcome, error) {
 	if ttl <= 0 {
-		res, _, err := fn()
-		return res, err
+		return fn()
 	}
 	if res, ok := c.get(key); ok {
 		return res, nil
@@ -106,9 +105,8 @@ func (c *resultCache) do(key string, ttl time.Duration, fn func() ([]Result, boo
 	c.inflight[key] = call
 	c.mu.Unlock()
 
-	var complete bool
-	call.results, complete, call.err = fn()
-	if call.err == nil && complete && len(call.results) > 0 {
+	call.results, call.err = fn()
+	if call.err == nil && !call.results.Partial() && len(call.results.Results) > 0 {
 		c.put(key, call.results, ttl)
 	}
 

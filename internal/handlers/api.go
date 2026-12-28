@@ -3,7 +3,10 @@ package handlers
 import (
 	"context"
 	"net/http"
+	"regexp"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/dx616b/musicx/internal/magnetmetadata"
 	"github.com/dx616b/musicx/internal/prowlarr"
@@ -21,6 +24,25 @@ type API struct {
 	Transmission *transmission.Client
 	prowlarrRef  **prowlarr.Prowlarr
 	Settings     *settings.Manager
+
+	liveMu      sync.Mutex
+	liveCache   map[int]transmission.Torrent
+	liveOK      bool
+	liveFetched time.Time
+}
+
+const liveCacheTTL = 1500 * time.Millisecond
+
+var btihRe = regexp.MustCompile(`(?i)btih:([a-f0-9]{40}|[a-z2-7]{32})`)
+
+func infoHashOf(infoHash, magnet string) string {
+	if h := strings.ToLower(strings.TrimSpace(infoHash)); h != "" {
+		return h
+	}
+	if m := btihRe.FindStringSubmatch(magnet); len(m) == 2 && len(m[1]) == 40 {
+		return strings.ToLower(m[1])
+	}
+	return ""
 }
 
 func NewAPI(s *search.Service, st *store.Store, tx *transmission.Client, pr **prowlarr.Prowlarr, sm *settings.Manager) *API {
@@ -91,15 +113,23 @@ func (a *API) SearchTorrents(c *fiber.Ctx) error {
 			musicOnly = false
 		}
 	}
-	results, err := a.Search.Search(c.Context(), q, musicOnly)
+	outcome, err := a.Search.SearchDetailed(c.Context(), q, musicOnly)
 	if err != nil {
 		return fiber.NewError(fiber.StatusBadGateway, err.Error())
 	}
+	results := outcome.Results
 	if results == nil {
 		results = []search.Result{}
 	}
 	_ = a.Store.RecordSearch(q, toStoredResults(results))
-	return c.JSON(fiber.Map{"query": q, "musicOnly": musicOnly, "results": results})
+	return c.JSON(fiber.Map{
+		"query":           q,
+		"musicOnly":       musicOnly,
+		"results":         results,
+		"partial":         outcome.Partial(),
+		"pendingIndexers": nonNil(outcome.Pending),
+		"failedIndexers":  nonNil(outcome.Failed),
+	})
 }
 
 func (a *API) TorrentStream(c *fiber.Ctx) error {
@@ -225,6 +255,13 @@ func (a *API) ListSearches(c *fiber.Ctx) error {
 	return c.JSON(fiber.Map{"searches": rows})
 }
 
+func nonNil(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	return in
+}
+
 func toStoredResults(in []search.Result) []store.SearchResult {
 	out := make([]store.SearchResult, len(in))
 	for i, r := range in {
@@ -262,6 +299,15 @@ func (a *API) CreateDownload(c *fiber.Ctx) error {
 	if a.Transmission == nil || !a.Transmission.Configured() {
 		return fiber.NewError(fiber.StatusServiceUnavailable, "transmission is not configured")
 	}
+	if hash := infoHashOf(body.InfoHash, raw); hash != "" {
+		if existing, found, err := a.Store.FindDownloadByInfoHash(hash); err == nil && found {
+			return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+				"error":    "already_queued",
+				"message":  "Already in downloads",
+				"download": existing,
+			})
+		}
+	}
 	magnet, err := prowlarr.ResolveMagnetURI(c.Context(), a.prowlarrClient(), raw, body.InfoHash, body.Title)
 	if err != nil {
 		return fiber.NewError(fiber.StatusBadRequest, err.Error())
@@ -270,10 +316,11 @@ func (a *API) CreateDownload(c *fiber.Ctx) error {
 	if err != nil {
 		return fiber.NewError(fiber.StatusBadGateway, err.Error())
 	}
-	row, err := a.Store.CreateDownload(body.Query, body.Title, magnet, body.InfoHash, body.Indexer, txID)
+	row, err := a.Store.CreateDownload(body.Query, body.Title, magnet, infoHashOf(body.InfoHash, magnet), body.Indexer, txID)
 	if err != nil {
 		return fiber.NewError(fiber.StatusInternalServerError, err.Error())
 	}
+	a.invalidateLive()
 	return c.Status(fiber.StatusCreated).JSON(row)
 }
 
@@ -290,7 +337,7 @@ type downloadView struct {
 }
 
 func (a *API) ListDownloads(c *fiber.Ctx) error {
-	live := a.syncTransmissionProgress(c.Context())
+	live, liveOK := a.syncTransmissionProgress(c.Context())
 	rows, err := a.Store.ListDownloads(200)
 	if err != nil {
 		return fiber.NewError(fiber.StatusInternalServerError, err.Error())
@@ -308,6 +355,8 @@ func (a *API) ListDownloads(c *fiber.Ctx) error {
 			if t.Error != 0 {
 				v.Error = t.ErrorString
 			}
+		} else if liveOK && row.TransmissionID != 0 && row.Status != "complete" {
+			v.Status = "missing"
 		}
 		out = append(out, v)
 	}
@@ -328,28 +377,42 @@ func downloadStatus(t transmission.Torrent) string {
 }
 
 // syncTransmissionProgress refreshes stored progress and returns live torrents keyed by Transmission id.
-func (a *API) syncTransmissionProgress(ctx context.Context) map[int]transmission.Torrent {
+// ok is false when Transmission is not configured or unreachable. Results are cached briefly so many
+// open tabs cost one Transmission call, and only tracked torrents are requested.
+func (a *API) syncTransmissionProgress(ctx context.Context) (map[int]transmission.Torrent, bool) {
 	if a.Transmission == nil || !a.Transmission.Configured() {
-		return nil
+		return nil, false
 	}
-	torrents, err := a.Transmission.ListTorrents(ctx)
-	if err != nil {
-		return nil
+	a.liveMu.Lock()
+	defer a.liveMu.Unlock()
+	if time.Since(a.liveFetched) < liveCacheTTL {
+		return a.liveCache, a.liveOK
 	}
-	byID := make(map[int]transmission.Torrent, len(torrents))
-	for _, t := range torrents {
-		byID[t.ID] = t
-	}
+
 	rows, err := a.Store.ListDownloads(500)
 	if err != nil {
-		return byID
+		return a.liveCache, a.liveOK
+	}
+	var ids []int
+	for _, row := range rows {
+		if row.TransmissionID != 0 {
+			ids = append(ids, row.TransmissionID)
+		}
+	}
+	byID := map[int]transmission.Torrent{}
+	if len(ids) > 0 {
+		torrents, err := a.Transmission.ListTorrentsByID(ctx, ids)
+		if err != nil {
+			a.liveCache, a.liveOK, a.liveFetched = nil, false, time.Now()
+			return nil, false
+		}
+		for _, t := range torrents {
+			byID[t.ID] = t
+		}
 	}
 	for _, row := range rows {
-		if row.TransmissionID == 0 {
-			continue
-		}
 		t, ok := byID[row.TransmissionID]
-		if !ok {
+		if !ok || row.TransmissionID == 0 {
 			continue
 		}
 		status := downloadStatus(t)
@@ -359,7 +422,14 @@ func (a *API) syncTransmissionProgress(ctx context.Context) map[int]transmission
 		}
 		_ = a.Store.UpdateProgress(row.ID, pct, status)
 	}
-	return byID
+	a.liveCache, a.liveOK, a.liveFetched = byID, true, time.Now()
+	return byID, true
+}
+
+func (a *API) invalidateLive() {
+	a.liveMu.Lock()
+	a.liveFetched = time.Time{}
+	a.liveMu.Unlock()
 }
 
 func (a *API) downloadForAction(c *fiber.Ctx) (*store.Download, error) {
@@ -386,6 +456,7 @@ func (a *API) PauseDownload(c *fiber.Ctx) error {
 		return fiber.NewError(fiber.StatusBadGateway, err.Error())
 	}
 	_ = a.Store.UpdateProgress(row.ID, row.PercentDone, "paused")
+	a.invalidateLive()
 	return c.JSON(fiber.Map{"ok": true})
 }
 
@@ -398,6 +469,7 @@ func (a *API) ResumeDownload(c *fiber.Ctx) error {
 		return fiber.NewError(fiber.StatusBadGateway, err.Error())
 	}
 	_ = a.Store.UpdateProgress(row.ID, row.PercentDone, "downloading")
+	a.invalidateLive()
 	return c.JSON(fiber.Map{"ok": true})
 }
 
@@ -410,11 +482,12 @@ func (a *API) RemoveDownload(c *fiber.Ctx) error {
 	if row.TransmissionID != 0 {
 		if err := a.Transmission.Remove(c.Context(), row.TransmissionID, c.QueryBool("deleteData", false)); err != nil {
 			// Already gone from Transmission is fine; anything else should be reported.
-			if !strings.Contains(err.Error(), "invalid or corrupt") && !strings.Contains(err.Error(), "no torrent") {
+			if left, lerr := a.Transmission.ListTorrentsByID(c.Context(), []int{row.TransmissionID}); lerr != nil || len(left) > 0 {
 				return fiber.NewError(fiber.StatusBadGateway, err.Error())
 			}
 		}
 	}
+	a.invalidateLive()
 	if _, err := a.Store.DeleteDownload(row.ID); err != nil {
 		return fiber.NewError(fiber.StatusInternalServerError, err.Error())
 	}

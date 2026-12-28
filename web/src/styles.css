@@ -340,3 +340,15 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   .downloads-toolbar { flex-direction: column; align-items: stretch; }
   .downloads-filter { max-width: none; }
 }
+
+.badge {
+  display: inline-block; padding: 0.05rem 0.4rem; margin-right: 0.35rem; border-radius: 999px;
+  border: 1px solid var(--border); font-size: 0.72rem; color: var(--text); background: var(--bg);
+}
+.badge-format { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.result-line { display: flex; flex-wrap: wrap; align-items: center; row-gap: 0.2rem; }
+.warn-banner {
+  margin: 0.5rem 0 1rem; padding: 0.55rem 0.8rem; border-radius: 8px;
+  border: 1px solid #c9a227; background: color-mix(in srgb, #c9a227 12%, var(--surface));
+}
+.bulk-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 0.25rem 0 0.5rem; }

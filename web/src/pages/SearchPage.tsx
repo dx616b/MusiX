@@ -18,6 +18,7 @@ export default function SearchPage() {
   const [loading, setLoading] = useState(false)
   const [searched, setSearched] = useState(false)
   const [fromCache, setFromCache] = useState(false)
+  const [missing, setMissing] = useState<string[]>([])
   const [error, setError] = useState<string | null>(null)
   const [results, setResults] = useState<SearchResult[]>([])
   const [history, setHistory] = useState<SearchHistory[]>([])
@@ -43,10 +44,12 @@ export default function SearchPage() {
       setLoading(true)
       setFromCache(false)
       setError(null)
+      setMissing([])
       setActiveQuery(trimmed)
       try {
         const data = await search(trimmed, musicMode, ctrl.signal)
         setResults(data.results ?? [])
+        setMissing([...(data.pendingIndexers ?? []), ...(data.failedIndexers ?? [])])
         setSearched(true)
         void loadHistory()
       } catch (err) {
@@ -73,6 +76,7 @@ export default function SearchPage() {
         setResults(row.results ?? [])
         setActiveQuery(q)
         setFromCache(true)
+        setMissing([])
         setSearched(true)
         setLoading(false)
       } catch (err) {
@@ -168,6 +172,15 @@ export default function SearchPage() {
       {fromCache && !loading && results.length > 0 && (
         <p className="muted cache-hint">
           Showing saved results.{' '}
+          <button type="button" className="text-btn" onClick={() => void executeSearch(activeQuery, musicOnly)}>
+            Search again
+          </button>
+        </p>
+      )}
+      {!loading && missing.length > 0 && (
+        <p className="warn-banner" role="status">
+          {missing.length} indexer{missing.length === 1 ? '' : 's'} didn’t respond in time
+          <span className="muted"> ({missing.slice(0, 4).join(', ')}{missing.length > 4 ? ', …' : ''})</span>.{' '}
           <button type="button" className="text-btn" onClick={() => void executeSearch(activeQuery, musicOnly)}>
             Search again
           </button>

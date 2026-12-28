@@ -1,6 +1,7 @@
 import { memo, useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react'
 import TorrentPreviewPanel from './TorrentPreviewPanel'
-import { formatBytes, magnetForResult, queueDownload, type SearchResult } from '../api'
+import { ApiError, formatBytes, magnetForResult, queueDownload, type SearchResult } from '../api'
+import { parseQuality, type Quality } from '../quality'
 import { useUi } from '../ui/UiProvider'
 
 const PAGE_SIZE = 100
@@ -11,12 +12,14 @@ function resultKey(r: SearchResult) {
 
 const ResultRow = memo(function ResultRow({
   r,
+  quality,
   busy,
   queued,
   onPreview,
   onDownload,
 }: {
   r: SearchResult
+  quality: Quality
   busy: boolean
   queued: boolean
   onPreview: (r: SearchResult) => void
@@ -26,7 +29,10 @@ const ResultRow = memo(function ResultRow({
     <li className="row result-row">
       <div className="result-meta">
         <strong>{r.title}</strong>
-        <span className="muted">
+        <span className="muted result-line">
+          {quality.format && <span className="badge badge-format">{quality.format}</span>}
+          {quality.detail && <span className="badge">{quality.detail}</span>}
+          {quality.year && <span className="badge">{quality.year}</span>}
           {r.indexer} · {formatBytes(r.size)} · {r.seeders} seeders
         </span>
       </div>
@@ -50,6 +56,7 @@ export default function ResultList({ results, query }: { results: SearchResult[]
   const [indexerFilter, setIndexerFilter] = useState('all')
   const [minSeeders, setMinSeeders] = useState('')
   const [maxSizeGb, setMaxSizeGb] = useState('')
+  const [formatFilter, setFormatFilter] = useState('all')
   const [sort, setSort] = useState<Sort>('seeders')
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE)
   const [busyKey, setBusyKey] = useState<string | null>(null)
@@ -60,6 +67,19 @@ export default function ResultList({ results, query }: { results: SearchResult[]
   const dIndexer = useDeferredValue(indexerFilter)
   const dMin = useDeferredValue(minSeeders)
   const dMax = useDeferredValue(maxSizeGb)
+  const dFormat = useDeferredValue(formatFilter)
+
+  const qualities = useMemo(() => {
+    const m = new Map<SearchResult, Quality>()
+    for (const r of results) m.set(r, parseQuality(r.title))
+    return m
+  }, [results])
+
+  const formats = useMemo(() => {
+    const set = new Set<string>()
+    qualities.forEach((q) => q.format && set.add(q.format))
+    return Array.from(set).sort()
+  }, [qualities])
 
   const indexers = useMemo(
     () => Array.from(new Set(results.map((r) => r.indexer).filter(Boolean))).sort((a, b) => a.localeCompare(b)),
@@ -72,6 +92,7 @@ export default function ResultList({ results, query }: { results: SearchResult[]
     const maxBytes = Number(dMax) * 1024 * 1024 * 1024
     const out = results.filter((r) => {
       if (dIndexer !== 'all' && r.indexer !== dIndexer) return false
+      if (dFormat !== 'all' && qualities.get(r)?.format !== dFormat) return false
       if (text && !`${r.title} ${r.indexer}`.toLowerCase().includes(text)) return false
       if (dMin.trim() !== '' && !Number.isNaN(min) && r.seeders < min) return false
       if (dMax.trim() !== '' && !Number.isNaN(maxBytes) && r.size > maxBytes) return false
@@ -81,11 +102,11 @@ export default function ResultList({ results, query }: { results: SearchResult[]
     else if (sort === 'title') out.sort((a, b) => a.title.localeCompare(b.title))
     else out.sort((a, b) => b.seeders - a.seeders)
     return out
-  }, [results, dTitle, dIndexer, dMin, dMax, sort])
+  }, [results, qualities, dTitle, dIndexer, dFormat, dMin, dMax, sort])
 
   useEffect(() => {
     setVisibleCount(PAGE_SIZE)
-  }, [results, dTitle, dIndexer, dMin, dMax, sort])
+  }, [results, dTitle, dIndexer, dFormat, dMin, dMax, sort])
 
   const onPreview = useCallback((r: SearchResult) => setPreview(r), [])
 
@@ -103,6 +124,11 @@ export default function ResultList({ results, query }: { results: SearchResult[]
         setQueued((s) => new Set(s).add(key))
         toast(`Queued: ${r.title}`, 'success')
       } catch (err) {
+        if (err instanceof ApiError && err.code === 'already_queued') {
+          setQueued((s) => new Set(s).add(key))
+          toast('Already in downloads', 'info')
+          return
+        }
         toast(err instanceof Error ? err.message : 'Download failed', 'error')
       } finally {
         setBusyKey(null)
@@ -114,13 +140,14 @@ export default function ResultList({ results, query }: { results: SearchResult[]
   function clearFilters() {
     setTitleFilter('')
     setIndexerFilter('all')
+    setFormatFilter('all')
     setMinSeeders('')
     setMaxSizeGb('')
   }
 
   if (results.length === 0) return null
 
-  const filtersActive = titleFilter || indexerFilter !== 'all' || minSeeders || maxSizeGb
+  const filtersActive = titleFilter || indexerFilter !== 'all' || formatFilter !== 'all' || minSeeders || maxSizeGb
 
   return (
     <>
@@ -146,6 +173,19 @@ export default function ResultList({ results, query }: { results: SearchResult[]
               ))}
             </select>
           </label>
+          {formats.length > 0 && (
+            <label>
+              <span className="muted">Format</span>
+              <select value={formatFilter} onChange={(e) => setFormatFilter(e.target.value)}>
+                <option value="all">All formats</option>
+                {formats.map((f) => (
+                  <option key={f} value={f}>
+                    {f}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <label>
             <span className="muted">Min seeders</span>
             <input type="number" min={0} value={minSeeders} onChange={(e) => setMinSeeders(e.target.value)} placeholder="0" />
@@ -183,6 +223,7 @@ export default function ResultList({ results, query }: { results: SearchResult[]
             <ResultRow
               key={key}
               r={r}
+              quality={qualities.get(r) ?? {}}
               busy={busyKey === key}
               queued={queued.has(key)}
               onPreview={onPreview}

@@ -103,6 +103,7 @@ CREATE INDEX IF NOT EXISTS idx_searches_searched_at ON searches(searched_at DESC
 	}
 	_, _ = s.db.Exec(`ALTER TABLE searches ADD COLUMN results_json TEXT NOT NULL DEFAULT '[]'`)
 	_, _ = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_downloads_transmission_id ON downloads(transmission_id)`)
+	_, _ = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_downloads_info_hash ON downloads(LOWER(info_hash))`)
 	return nil
 }
 
@@ -276,6 +277,25 @@ FROM downloads ORDER BY id DESC LIMIT ?`, limit)
 		out = append(out, *d)
 	}
 	return out, rows.Err()
+}
+
+// FindDownloadByInfoHash returns the newest download with this info hash (case-insensitive).
+func (s *Store) FindDownloadByInfoHash(infoHash string) (*Download, bool, error) {
+	h := strings.ToLower(strings.TrimSpace(infoHash))
+	if h == "" {
+		return nil, false, nil
+	}
+	row := s.db.QueryRow(`
+SELECT id, query, title, magnet, info_hash, indexer, status, transmission_id, percent_done, created_at, updated_at
+FROM downloads WHERE LOWER(info_hash) = ? ORDER BY id DESC LIMIT 1`, h)
+	d, err := scanDownload(row)
+	if err == sql.ErrNoRows {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return d, true, nil
 }
 
 func (s *Store) DeleteDownload(id int64) (bool, error) {

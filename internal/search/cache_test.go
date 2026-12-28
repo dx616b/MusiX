@@ -10,10 +10,10 @@ import (
 func TestResultCacheSharesInflightAndCaches(t *testing.T) {
 	var c resultCache
 	var calls int32
-	fn := func() ([]Result, bool, error) {
+	fn := func() (Outcome, error) {
 		atomic.AddInt32(&calls, 1)
 		time.Sleep(100 * time.Millisecond)
-		return []Result{{Title: "x"}}, true, nil
+		return Outcome{Results: []Result{{Title: "x"}}}, nil
 	}
 
 	var wg sync.WaitGroup
@@ -38,9 +38,9 @@ func TestResultCacheSharesInflightAndCaches(t *testing.T) {
 func TestResultCacheSkipsPartialResults(t *testing.T) {
 	var c resultCache
 	var calls int32
-	fn := func() ([]Result, bool, error) {
+	fn := func() (Outcome, error) {
 		atomic.AddInt32(&calls, 1)
-		return []Result{{Title: "x"}}, false, nil
+		return Outcome{Results: []Result{{Title: "x"}}, Pending: []string{"slow"}}, nil
 	}
 	for i := 0; i < 2; i++ {
 		if _, err := c.do("k", time.Minute, fn); err != nil {

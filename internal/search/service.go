@@ -46,21 +46,38 @@ func sourceTimeout() time.Duration {
 	return 45 * time.Second
 }
 
+// Outcome is a search result set plus which indexers did not contribute.
+type Outcome struct {
+	Results []Result
+	Pending []string // still running when the search returned early
+	Failed  []string // failed or timed out
+}
+
+// Partial reports whether some indexers are missing from Results.
+func (o Outcome) Partial() bool { return len(o.Pending)+len(o.Failed) > 0 }
+
 func (s *Service) Search(ctx context.Context, query string, musicOnly bool) ([]Result, error) {
+	o, err := s.SearchDetailed(ctx, query, musicOnly)
+	return o.Results, err
+}
+
+// SearchDetailed is Search plus the names of indexers that were slow or failed.
+func (s *Service) SearchDetailed(ctx context.Context, query string, musicOnly bool) (Outcome, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
-		return nil, nil
+		return Outcome{}, nil
 	}
 
-	return s.cache.do(cacheKey(query, musicOnly), cacheTTL(), func() ([]Result, bool, error) {
+	return s.cache.do(cacheKey(query, musicOnly), cacheTTL(), func() (Outcome, error) {
 		return s.search(ctx, query, musicOnly)
 	})
 }
 
-func (s *Service) search(ctx context.Context, query string, musicOnly bool) ([]Result, bool, error) {
+func (s *Service) search(ctx context.Context, query string, musicOnly bool) (Outcome, error) {
 	var (
 		mu      sync.Mutex
-		partial bool
+		pending []string
+		failed  []string
 		merged  []*prowlarr.Torrent
 		wg      sync.WaitGroup
 	)
@@ -77,12 +94,17 @@ func (s *Service) search(ctx context.Context, query string, musicOnly bool) ([]R
 			switch {
 			case errors.As(err, &pe):
 				mu.Lock()
-				partial = true
+				for _, n := range pe.Pending {
+					pending = append(pending, source+": "+n)
+				}
+				for _, n := range pe.Failed {
+					failed = append(failed, source+": "+n)
+				}
 				mu.Unlock()
 			case err != nil:
 				log.Warnf("search %s failed after %v: %v", source, time.Since(started).Round(time.Millisecond), err)
 				mu.Lock()
-				partial = true
+				failed = append(failed, source)
 				mu.Unlock()
 				return
 			}
@@ -145,5 +167,5 @@ func (s *Service) search(ctx context.Context, query string, musicOnly bool) ([]R
 			GUID:        t.Guid,
 		})
 	}
-	return out, !partial, nil
+	return Outcome{Results: out, Pending: pending, Failed: failed}, nil
 }

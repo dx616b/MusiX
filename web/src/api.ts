@@ -107,10 +107,19 @@ async function httpDelete(path: string): Promise<unknown> {
 /** Default torrent metadata timeout (seconds); matches server unless TORRENT_MAGNET_METADATA_TIMEOUT_SECS is set. */
 export const PREVIEW_METADATA_TIMEOUT_SECS = 90
 
+export interface SearchResponse {
+  query: string
+  musicOnly: boolean
+  results: SearchResult[]
+  partial?: boolean
+  pendingIndexers?: string[]
+  failedIndexers?: string[]
+}
+
 export function search(q: string, musicOnly = true, signal?: AbortSignal) {
   const params = new URLSearchParams({ q })
   params.set('musicOnly', musicOnly ? '1' : '0')
-  return get<{ query: string; musicOnly: boolean; results: SearchResult[] }>(`/api/search?${params}`, signal)
+  return get<SearchResponse>(`/api/search?${params}`, signal)
 }
 
 /** Match server-side search key normalization (store.normalizeSearchQuery). */
