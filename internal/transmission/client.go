@@ -74,11 +74,16 @@ func (c *Client) Configured() bool {
 }
 
 func (c *Client) AddMagnet(ctx context.Context, magnet string) (id int, err error) {
+	return c.AddMagnetPaused(ctx, magnet, false)
+}
+
+// AddMagnetPaused adds a magnet, optionally paused (used to pick files before the download starts).
+func (c *Client) AddMagnetPaused(ctx context.Context, magnet string, paused bool) (id int, err error) {
 	resp, err := c.rpc(ctx, map[string]interface{}{
 		"method": "torrent-add",
 		"arguments": map[string]interface{}{
 			"filename": strings.TrimSpace(magnet),
-			"paused":   false,
+			"paused":   paused,
 		},
 	})
 	if err != nil {
@@ -143,6 +148,36 @@ func (c *Client) torrentAction(ctx context.Context, method string, id int, extra
 	}
 	_, err := c.rpc(ctx, map[string]interface{}{"method": method, "arguments": args})
 	return err
+}
+
+// FileCount returns how many files the torrent has; 0 while metadata is still being fetched.
+func (c *Client) FileCount(ctx context.Context, id int) (int, error) {
+	resp, err := c.rpc(ctx, map[string]interface{}{
+		"method": "torrent-get",
+		"arguments": map[string]interface{}{
+			"ids":    []int{id},
+			"fields": []string{"id", "files"},
+		},
+	})
+	if err != nil {
+		return 0, err
+	}
+	torrents, _ := resp.Arguments["torrents"].([]interface{})
+	if len(torrents) == 0 {
+		return 0, fmt.Errorf("torrent %d not found", id)
+	}
+	t, _ := torrents[0].(map[string]interface{})
+	files, _ := t["files"].([]interface{})
+	return len(files), nil
+}
+
+// SetWantedFiles marks only the given file indexes as wanted; every other file is skipped.
+func (c *Client) SetWantedFiles(ctx context.Context, id int, wanted, unwanted []int) error {
+	extra := map[string]interface{}{"files-wanted": wanted}
+	if len(unwanted) > 0 {
+		extra["files-unwanted"] = unwanted
+	}
+	return c.torrentAction(ctx, "torrent-set", id, extra)
 }
 
 func (c *Client) Pause(ctx context.Context, id int) error {

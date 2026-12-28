@@ -257,7 +257,7 @@ export default function DownloadsPage() {
                       {d.percentDone.toFixed(1)}%
                       {d.sizeWhenDone ? ` of ${formatBytes(d.sizeWhenDone)}` : ''}
                       {' · '}
-                      {d.status === 'missing' ? 'Missing' : paused ? 'Paused' : finished ? 'Complete' : `${formatSpeed(d.rateDownload)} · ETA ${formatEta(d.eta)}`}
+                      {d.status === 'missing' ? 'Missing' : d.status === 'preparing' ? 'Preparing: fetching file list…' : paused ? 'Paused' : finished ? 'Complete' : `${formatSpeed(d.rateDownload)} · ETA ${formatEta(d.eta)}`}
                       {d.peersConnected ? ` · ${d.peersConnected} peers` : ''}
                       {d.indexer ? ` · ${d.indexer}` : ''}
                     </span>

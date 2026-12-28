@@ -189,11 +189,14 @@ export function queueDownload(payload: {
   magnet: string
   infoHash?: string
   indexer?: string
+  files?: number[]
+  fileCount?: number
 }) {
   return post<Download>('/api/downloads', payload)
 }
 
 export interface TorrentPreviewFile {
+  index: number
   path: string
   size: number
   audio: boolean

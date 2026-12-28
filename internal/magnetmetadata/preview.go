@@ -25,6 +25,7 @@ var (
 
 // File is one path inside the torrent.
 type File struct {
+	Index int    `json:"index"`
 	Path  string `json:"path"`
 	Size  int64  `json:"size"`
 	Audio bool   `json:"audio"`
@@ -151,9 +152,10 @@ func PreviewMagnet(ctx context.Context, magnetURI string) (*Preview, error) {
 		Truncated: truncated,
 		Files:     make([]File, 0, len(files)),
 	}
-	for _, f := range files {
+	for i, f := range files {
 		path := f.Path()
 		out.Files = append(out.Files, File{
+			Index: i,
 			Path:  path,
 			Size:  f.Length(),
 			Audio: isAudioPath(path),

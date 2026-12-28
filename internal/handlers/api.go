@@ -2,12 +2,14 @@ package handlers
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
 
+	log "github.com/dx616b/musicx/internal/log"
 	"github.com/dx616b/musicx/internal/magnetmetadata"
 	"github.com/dx616b/musicx/internal/prowlarr"
 	"github.com/dx616b/musicx/internal/search"
@@ -24,6 +26,8 @@ type API struct {
 	Transmission *transmission.Client
 	prowlarrRef  **prowlarr.Prowlarr
 	Settings     *settings.Manager
+
+	preparing sync.Map // transmission id -> struct{}: paused while files are being selected
 
 	liveMu      sync.Mutex
 	liveCache   map[int]transmission.Torrent
@@ -284,12 +288,65 @@ func toStoredResults(in []search.Result) []store.SearchResult {
 	return out
 }
 
+// selectFilesWhenReady waits for torrent metadata, keeps only the chosen files, then starts the torrent.
+// If metadata never arrives the torrent stays paused so the user can decide, instead of downloading everything.
+func (a *API) selectFilesWhenReady(txID int, wanted []int) {
+	defer a.preparing.Delete(txID)
+	deadline := time.Now().Add(3 * time.Minute)
+	for time.Now().Before(deadline) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		n, err := a.Transmission.FileCount(ctx, txID)
+		cancel()
+		if err != nil {
+			log.Warnf("downloads: file selection for torrent %d: %v", txID, err)
+			return
+		}
+		if n > 0 {
+			keep := make(map[int]struct{}, len(wanted))
+			var w, u []int
+			for _, i := range wanted {
+				if i >= 0 && i < n {
+					if _, dup := keep[i]; !dup {
+						keep[i] = struct{}{}
+						w = append(w, i)
+					}
+				}
+			}
+			for i := 0; i < n; i++ {
+				if _, ok := keep[i]; !ok {
+					u = append(u, i)
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			if len(w) == 0 {
+				log.Warnf("downloads: torrent %d: no selected file index is valid (files=%d); leaving paused", txID, n)
+				return
+			}
+			if err := a.Transmission.SetWantedFiles(ctx, txID, w, u); err != nil {
+				log.Warnf("downloads: set wanted files on torrent %d: %v", txID, err)
+				return
+			}
+			if err := a.Transmission.Resume(ctx, txID); err != nil {
+				log.Warnf("downloads: start torrent %d: %v", txID, err)
+			}
+			a.invalidateLive()
+			return
+		}
+		time.Sleep(time.Second)
+	}
+	log.Warnf("downloads: torrent %d metadata not available after 3m; left paused", txID)
+}
+
 type createDownloadBody struct {
 	Query    string `json:"query"`
 	Title    string `json:"title"`
 	Magnet   string `json:"magnet"`
 	InfoHash string `json:"infoHash"`
 	Indexer  string `json:"indexer"`
+	// Files are indexes (as returned by torrent preview) of the only files to download; empty means all.
+	Files     []int `json:"files"`
+	FileCount int   `json:"fileCount"`
 }
 
 func (a *API) CreateDownload(c *fiber.Ctx) error {
@@ -317,9 +374,15 @@ func (a *API) CreateDownload(c *fiber.Ctx) error {
 	if err != nil {
 		return fiber.NewError(fiber.StatusBadRequest, err.Error())
 	}
-	txID, err := a.Transmission.AddMagnet(c.Context(), magnet)
+	selective := len(body.Files) > 0 && (body.FileCount == 0 || len(body.Files) < body.FileCount)
+	txID, err := a.Transmission.AddMagnetPaused(c.Context(), magnet, selective)
 	if err != nil {
 		return fiber.NewError(fiber.StatusBadGateway, err.Error())
+	}
+	if selective {
+		body.Title = fmt.Sprintf("%s [%d of %d files]", body.Title, len(body.Files), body.FileCount)
+		a.preparing.Store(txID, struct{}{})
+		go a.selectFilesWhenReady(txID, body.Files)
 	}
 	row, err := a.Store.CreateDownload(body.Query, body.Title, magnet, infoHashOf(body.InfoHash, magnet), body.Indexer, txID)
 	if err != nil {
@@ -352,6 +415,9 @@ func (a *API) ListDownloads(c *fiber.Ctx) error {
 		v := downloadView{Download: row, ETA: -1}
 		if t, ok := live[row.TransmissionID]; ok && row.TransmissionID != 0 {
 			v.Live = true
+			if _, prep := a.preparing.Load(row.TransmissionID); prep {
+				v.Status = "preparing"
+			}
 			v.SizeWhenDone = t.SizeWhenDone
 			v.RateDownload = t.RateDownload
 			v.RateUpload = t.RateUpload
@@ -421,6 +487,9 @@ func (a *API) syncTransmissionProgress(ctx context.Context) (map[int]transmissio
 			continue
 		}
 		status := downloadStatus(t)
+		if _, prep := a.preparing.Load(row.TransmissionID); prep {
+			status = "preparing"
+		}
 		pct := t.PercentDone * 100
 		if row.Status == status && row.PercentDone == pct {
 			continue
