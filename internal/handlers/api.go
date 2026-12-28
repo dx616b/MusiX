@@ -2,6 +2,8 @@ package handlers
 
 import (
 	"context"
+	"encoding/base32"
+	"encoding/hex"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -48,13 +50,35 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
-// rowHash returns the row's validated lowercase info hash, or "" when it cannot be used to address Transmission.
+// rowHash returns the row's lowercase info hash, from the stored hash or else from its magnet link,
+// or "" when neither is usable. Transmission is only ever addressed by this hash.
 func rowHash(row store.Download) string {
-	h := strings.ToLower(strings.TrimSpace(row.InfoHash))
-	if len(h) == 40 && btihHex.MatchString(h) {
+	if h := strings.ToLower(strings.TrimSpace(row.InfoHash)); validHash(h) {
 		return h
 	}
-	return ""
+	return hashFromMagnet(row.Magnet)
+}
+
+func validHash(h string) bool {
+	h = strings.ToLower(strings.TrimSpace(h))
+	return len(h) == 40 && btihHex.MatchString(h)
+}
+
+// hashFromMagnet extracts the btih info hash (hex, or base32 converted to hex) from a magnet link.
+func hashFromMagnet(magnet string) string {
+	m := btihRe.FindStringSubmatch(magnet)
+	if len(m) != 2 {
+		return ""
+	}
+	raw := m[1]
+	if len(raw) == 40 {
+		return strings.ToLower(raw)
+	}
+	b, err := base32.StdEncoding.DecodeString(strings.ToUpper(raw))
+	if err != nil || len(b) != 20 {
+		return ""
+	}
+	return hex.EncodeToString(b)
 }
 
 var btihHex = regexp.MustCompile(`^[a-f0-9]{40}$`)
@@ -492,11 +516,7 @@ func (a *API) syncTransmissionProgress(ctx context.Context) (map[string]transmis
 	if err != nil {
 		return a.liveCache, a.liveOK
 	}
-	rows, reachable := a.healMissingHashes(ctx, rows)
-	if !reachable {
-		a.liveCache, a.liveOK, a.liveFetched = nil, false, time.Now()
-		return nil, false
-	}
+	rows = a.persistMagnetHashes(rows)
 
 	// Torrents are addressed by info hash: Transmission ids can change when the daemon restarts.
 	var refs []transmission.Ref
@@ -536,72 +556,20 @@ func (a *API) syncTransmissionProgress(ctx context.Context) (map[string]transmis
 	return byID, true
 }
 
-// healMissingHashes gives rows created without an info hash one, when Transmission still has a
-// torrent with the stored id and a matching name. Rows that cannot be matched stay hashless and are
-// reported as gone, since they can no longer be tied to a torrent safely.
-func (a *API) healMissingHashes(ctx context.Context, rows []store.Download) ([]store.Download, bool) {
-	need := false
-	for _, r := range rows {
-		if rowHash(r) == "" && r.TransmissionID != 0 {
-			need = true
-			break
-		}
-	}
-	if !need {
-		return rows, true
-	}
-	all, err := a.Transmission.ListTorrents(ctx)
-	if err != nil {
-		return rows, false
-	}
-	byID := make(map[int]transmission.Torrent, len(all))
-	for _, t := range all {
-		byID[t.ID] = t
-	}
+// persistMagnetHashes stores the info hash parsed from a row's magnet link when the row has none.
+// The hash is read from the magnet itself, never guessed from names.
+func (a *API) persistMagnetHashes(rows []store.Download) []store.Download {
 	for i, r := range rows {
-		if rowHash(r) != "" || r.TransmissionID == 0 {
+		if validHash(r.InfoHash) {
 			continue
 		}
-		t, ok := byID[r.TransmissionID]
-		if !ok || !namesMatch(r.Title, t.Name) {
-			continue
-		}
-		h := strings.ToLower(t.HashString)
-		if err := a.Store.SetInfoHash(r.ID, h); err == nil {
-			rows[i].InfoHash = h
+		if h := hashFromMagnet(r.Magnet); h != "" {
+			if err := a.Store.SetInfoHash(r.ID, h); err == nil {
+				rows[i].InfoHash = h
+			}
 		}
 	}
-	return rows, true
-}
-
-var nonAlnum = regexp.MustCompile(`[^a-z0-9]+`)
-
-func nameTokens(s string) map[string]struct{} {
-	out := map[string]struct{}{}
-	for _, t := range nonAlnum.Split(strings.ToLower(s), -1) {
-		if len(t) >= 2 {
-			out[t] = struct{}{}
-		}
-	}
-	return out
-}
-
-// namesMatch is true when most words of the shorter name appear in the other.
-func namesMatch(a, b string) bool {
-	ta, tb := nameTokens(a), nameTokens(b)
-	if len(ta) == 0 || len(tb) == 0 {
-		return false
-	}
-	if len(ta) > len(tb) {
-		ta, tb = tb, ta
-	}
-	common := 0
-	for t := range ta {
-		if _, ok := tb[t]; ok {
-			common++
-		}
-	}
-	return float64(common)/float64(len(ta)) >= 0.7
+	return rows
 }
 
 func (a *API) invalidateLive() {

@@ -59,12 +59,13 @@ func TestSyncUsesInfoHashNotStoredTransmissionID(t *testing.T) {
 	}
 }
 
-func TestLegacyRowsWithoutHashAreHealedOrReportedGone(t *testing.T) {
+func TestRowsWithoutHashUseMagnetHashOnly(t *testing.T) {
+	const h = "3333333333333333333333333333333333333333"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"result": "success",
 			"arguments": map[string]interface{}{"torrents": []interface{}{
-				map[string]interface{}{"id": 5, "name": "Dune series - Frank Herbert EPUB MOBI", "hashString": "3333333333333333333333333333333333333333", "percentDone": 1.0, "status": 6},
+				map[string]interface{}{"id": 5, "name": "Dune series - Frank Herbert EPUB MOBI", "hashString": h, "percentDone": 1.0, "status": 6},
 			}},
 		})
 	}))
@@ -75,19 +76,28 @@ func TestLegacyRowsWithoutHashAreHealedOrReportedGone(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	same, _ := st.CreateDownload("q", "Dune series Frank Herbert EPUB MOBI", "m", "", "idx", 5)
-	stale, _ := st.CreateDownload("q", "CyberLink PowerDirector Ultimate 2024", "m", "", "idx", 5)
+	fromMagnet, _ := st.CreateDownload("q", "any title", "magnet:?xt=urn:btih:"+h+"&dn=x", "", "idx", 5)
+	// Same stored id and an almost identical title, but no hash anywhere: must not be linked by name.
+	noHash, _ := st.CreateDownload("q", "Dune series Frank Herbert EPUB MOBI", "https://example.test/file.torrent", "", "idx", 5)
 
 	a := &API{Store: st, Transmission: transmission.New(srv.URL, "", "")}
 	if _, ok := a.syncTransmissionProgress(context.Background()); !ok {
 		t.Fatal("sync should succeed")
 	}
-	healed, _ := st.GetDownload(same.ID)
-	if healed.InfoHash != "3333333333333333333333333333333333333333" {
-		t.Fatalf("matching row should get the hash, got %q", healed.InfoHash)
+	got, _ := st.GetDownload(fromMagnet.ID)
+	if got.InfoHash != h {
+		t.Fatalf("hash from magnet should be stored, got %q", got.InfoHash)
 	}
-	other, _ := st.GetDownload(stale.ID)
+	other, _ := st.GetDownload(noHash.ID)
 	if other.InfoHash != "" {
-		t.Fatalf("unrelated row must not be linked to the torrent, got %q", other.InfoHash)
+		t.Fatalf("row without any hash must stay unlinked, got %q", other.InfoHash)
+	}
+}
+
+func TestHashFromMagnetBase32(t *testing.T) {
+	// 20 bytes of 0x01 in base32 is "AEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIB".
+	got := hashFromMagnet("magnet:?xt=urn:btih:AEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIB")
+	if got != "0101010101010101010101010101010101010101" {
+		t.Fatalf("got %q", got)
 	}
 }
