@@ -157,7 +157,15 @@ func (s *Service) search(ctx context.Context, query string, musicOnly, relevantO
 		}
 		filtered = FilterMusicTorrents(filtered, categorized)
 	}
+	matcher := newTitleMatcher(query)
+	tiers := make(map[*prowlarr.Torrent]int, len(filtered))
+	for _, t := range filtered {
+		tiers[t] = matcher.Tier(t.Title)
+	}
 	sort.SliceStable(filtered, func(i, j int) bool {
+		if ti, tj := tiers[filtered[i]], tiers[filtered[j]]; ti != tj {
+			return ti > tj
+		}
 		if filtered[i].Seeders != filtered[j].Seeders {
 			return filtered[i].Seeders > filtered[j].Seeders
 		}

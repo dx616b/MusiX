@@ -48,7 +48,7 @@ const ResultRow = memo(function ResultRow({
   )
 })
 
-type Sort = 'seeders' | 'size' | 'title'
+type Sort = 'relevance' | 'seeders' | 'size' | 'title'
 
 export default function ResultList({ results, query }: { results: SearchResult[]; query: string }) {
   const { toast } = useUi()
@@ -57,7 +57,7 @@ export default function ResultList({ results, query }: { results: SearchResult[]
   const [minSeeders, setMinSeeders] = useState('')
   const [maxSizeGb, setMaxSizeGb] = useState('')
   const [formatFilter, setFormatFilter] = useState('all')
-  const [sort, setSort] = useState<Sort>('seeders')
+  const [sort, setSort] = useState<Sort>('relevance')
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE)
   const [busyKey, setBusyKey] = useState<string | null>(null)
   const [queued, setQueued] = useState<Set<string>>(() => new Set())
@@ -100,7 +100,7 @@ export default function ResultList({ results, query }: { results: SearchResult[]
     })
     if (sort === 'size') out.sort((a, b) => b.size - a.size)
     else if (sort === 'title') out.sort((a, b) => a.title.localeCompare(b.title))
-    else out.sort((a, b) => b.seeders - a.seeders)
+    else if (sort === 'seeders') out.sort((a, b) => b.seeders - a.seeders)
     return out
   }, [results, qualities, dTitle, dIndexer, dFormat, dMin, dMax, sort])
 
@@ -197,6 +197,7 @@ export default function ResultList({ results, query }: { results: SearchResult[]
           <label>
             <span className="muted">Sort by</span>
             <select value={sort} onChange={(e) => setSort(e.target.value as Sort)}>
+              <option value="relevance">Best match</option>
               <option value="seeders">Seeders</option>
               <option value="size">Size</option>
               <option value="title">Title</option>

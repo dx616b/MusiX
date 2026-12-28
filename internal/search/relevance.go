@@ -52,11 +52,61 @@ func newTitleMatcher(query string) titleMatcher {
 	return titleMatcher{tokens: queryTokens(query)}
 }
 
-func (m titleMatcher) Matches(title string) bool {
+func (m titleMatcher) Matches(title string) bool { return m.Tier(title) > 0 }
+
+// Match tiers, best last. Tier 0 means the title does not contain every query word.
+const (
+	tierNone     = 0
+	tierAnyOrder = 1 // every word present
+	tierInOrder  = 2 // every word present, in query order
+	tierPhrase   = 3 // query words appear next to each other, in order
+)
+
+// Tier rates how closely a title matches the query.
+func (m titleMatcher) Tier(title string) int {
 	if len(m.tokens) == 0 {
-		return true
+		return tierPhrase
 	}
 	words := tokenize(title)
+	if !m.containsAll(words) {
+		return tierNone
+	}
+	if hasPhrase(words, m.tokens) {
+		return tierPhrase
+	}
+	if hasInOrder(words, m.tokens) {
+		return tierInOrder
+	}
+	return tierAnyOrder
+}
+
+func hasPhrase(words, tokens []string) bool {
+	for i := 0; i+len(tokens) <= len(words); i++ {
+		ok := true
+		for k, qt := range tokens {
+			if !strings.HasPrefix(words[i+k], qt) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
+func hasInOrder(words, tokens []string) bool {
+	k := 0
+	for _, w := range words {
+		if k < len(tokens) && strings.HasPrefix(w, tokens[k]) {
+			k++
+		}
+	}
+	return k == len(tokens)
+}
+
+func (m titleMatcher) containsAll(words []string) bool {
 	joined := ""
 	for _, qt := range m.tokens {
 		if wordPrefix(words, qt) {
