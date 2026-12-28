@@ -185,7 +185,13 @@ func (s *Service) search(ctx context.Context, query string, musicOnly, relevantO
 		if _, ok := seen[key]; ok {
 			continue
 		}
+		// The same upload often shows up twice from one indexer with different GUIDs.
+		alt := "ts:" + strings.ToLower(t.IndexerName) + "|" + strings.ToLower(t.Title) + "|" + strconv.FormatUint(uint64(t.Size), 10)
+		if _, ok := seen[alt]; ok {
+			continue
+		}
 		seen[key] = struct{}{}
+		seen[alt] = struct{}{}
 		out = append(out, Result{
 			Title:       t.Title,
 			Size:        t.Size,
