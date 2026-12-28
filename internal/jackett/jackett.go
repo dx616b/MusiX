@@ -1,6 +1,7 @@
 package jackett
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/xml"
@@ -73,6 +74,7 @@ func New(baseURL, apiKey string, musicCategories []string) *Jackett {
 
 	c := resty.New().
 		SetBaseURL(baseURL).
+		SetTimeout(60*time.Second).
 		// Jackett uses apikey query param, not header.
 		// Keep redirect handling default.
 		SetHeader("Accept", "application/xml, application/rss+xml, */*")
@@ -433,7 +435,7 @@ func (j *Jackett) searchTorznab(ctx context.Context, q, function string, categor
 	params.Set("q", q)
 	params.Set("apikey", j.apiKey)
 	params.Set("offset", "0")
-	params.Set("limit", "5000")
+	params.Set("limit", "1000")
 	params.Set("extended", "1")
 	for _, c := range categories {
 		c = strings.TrimSpace(c)
@@ -460,11 +462,9 @@ func (j *Jackett) searchTorznab(ctx context.Context, q, function string, categor
 		return nil, fmt.Errorf("jackett torznab http %d: %s", resp.StatusCode(), truncateForLog(body, 2000))
 	}
 
-	body := string(resp.Body())
 	log.Infof("Jackett: Torznab request success - function=%s http=%d bytes=%d",
-		function, resp.StatusCode(), len(body))
-
-	torrents, perr := parseTorznabRSS(strings.NewReader(body))
+		function, resp.StatusCode(), len(resp.Body()))
+	torrents, perr := parseTorznabRSS(bytes.NewReader(resp.Body()))
 	if perr != nil {
 		log.Errorf("Jackett: Torznab RSS parse failed - function=%s: %v", function, perr)
 		return nil, perr

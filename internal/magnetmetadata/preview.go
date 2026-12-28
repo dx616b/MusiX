@@ -25,9 +25,9 @@ var (
 
 // File is one path inside the torrent.
 type File struct {
-	Path    string `json:"path"`
-	Size    int64  `json:"size"`
-	Audio   bool   `json:"audio"`
+	Path  string `json:"path"`
+	Size  int64  `json:"size"`
+	Audio bool   `json:"audio"`
 }
 
 // Preview is torrent metadata for UI display.

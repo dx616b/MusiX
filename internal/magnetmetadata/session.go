@@ -25,6 +25,7 @@ type torrentSession struct {
 var (
 	sessions    sync.Map // info hash -> *torrentSession
 	sessJanOnce sync.Once
+	registerMu  sync.Mutex
 )
 
 func normalizeInfoHash(ih string) string {
@@ -117,6 +118,7 @@ func registerSession(ih, magnetURI string, t *torrent.Torrent) {
 	if ih == "" || t == nil {
 		return
 	}
+	registerMu.Lock()
 	enforceSessionCap()
 	sessions.Store(ih, &torrentSession{
 		refs:     1,
@@ -124,6 +126,7 @@ func registerSession(ih, magnetURI string, t *torrent.Torrent) {
 		torrent:  t,
 		lastUsed: time.Now(),
 	})
+	registerMu.Unlock()
 	startSessionJanitor()
 }
 
@@ -240,6 +243,9 @@ func acquireTorrent(ctx context.Context, magnetURI string) (*torrent.Torrent, er
 	unlock := lockHash(magnetURI)
 	defer unlock()
 
+	if t := retainSession(ih); t != nil {
+		return t, nil
+	}
 	cl, err := lazyClient()
 	if err != nil {
 		return nil, err

@@ -28,6 +28,13 @@ export interface Download {
   percentDone: number
   createdAt: string
   updatedAt: string
+  sizeWhenDone?: number
+  rateDownload?: number
+  rateUpload?: number
+  eta?: number
+  peersConnected?: number
+  error?: string
+  live?: boolean
 }
 
 export type ApiErrorBody = {
@@ -65,8 +72,12 @@ async function readApiError(res: Response): Promise<ApiError> {
   return new ApiError({ message: text }, text || res.statusText)
 }
 
-async function get<T>(path: string): Promise<T> {
-  const res = await fetch(path)
+export function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === 'AbortError'
+}
+
+async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(path, { signal })
   if (!res.ok) throw await readApiError(res)
   return res.json()
 }
@@ -96,10 +107,10 @@ async function httpDelete(path: string): Promise<unknown> {
 /** Default torrent metadata timeout (seconds); matches server unless TORRENT_MAGNET_METADATA_TIMEOUT_SECS is set. */
 export const PREVIEW_METADATA_TIMEOUT_SECS = 90
 
-export function search(q: string, musicOnly = true) {
+export function search(q: string, musicOnly = true, signal?: AbortSignal) {
   const params = new URLSearchParams({ q })
   params.set('musicOnly', musicOnly ? '1' : '0')
-  return get<{ query: string; musicOnly: boolean; results: SearchResult[] }>(`/api/search?${params}`)
+  return get<{ query: string; musicOnly: boolean; results: SearchResult[] }>(`/api/search?${params}`, signal)
 }
 
 /** Match server-side search key normalization (store.normalizeSearchQuery). */
@@ -118,8 +129,8 @@ export function listSearches(limit = 50, includeResults = false) {
   return get<{ searches: SearchHistory[] }>(`/api/searches?${params}`)
 }
 
-export function getStoredSearch(q: string) {
-  return get<SearchHistory>(`/api/searches?q=${encodeURIComponent(q)}`)
+export function getStoredSearch(q: string, signal?: AbortSignal) {
+  return get<SearchHistory>(`/api/searches?q=${encodeURIComponent(q)}`, signal)
 }
 
 /** Remove one saved search by query text. */
@@ -134,6 +145,32 @@ export function clearAllStoredSearches() {
 
 export function listDownloads() {
   return get<{ downloads: Download[] }>('/api/downloads')
+}
+
+export function pauseDownload(id: number) {
+  return post<{ ok: boolean }>(`/api/downloads/${id}/pause`, {})
+}
+
+export function resumeDownload(id: number) {
+  return post<{ ok: boolean }>(`/api/downloads/${id}/resume`, {})
+}
+
+export function removeDownload(id: number, deleteData = false) {
+  return httpDelete(`/api/downloads/${id}?deleteData=${deleteData ? '1' : '0'}`)
+}
+
+export function getHealth() {
+  return get<{ status: string; prowlarr: boolean; jackett: boolean; transmission: boolean }>('/api/health')
+}
+
+export function testConnection(body: {
+  service: 'prowlarr' | 'jackett' | 'transmission'
+  url: string
+  apiKey?: string
+  username?: string
+  password?: string
+}) {
+  return post<{ ok: boolean; message: string }>('/api/settings/test', body)
 }
 
 export function queueDownload(payload: {
@@ -256,8 +293,8 @@ export function previewTorrent(opts: {
   infoHash?: string
   downloadUrl?: string
   title: string
-}) {
-  return get<TorrentPreview>(`/api/torrent/preview?${torrentQueryParams(opts)}`)
+}, signal?: AbortSignal) {
+  return get<TorrentPreview>(`/api/torrent/preview?${torrentQueryParams(opts)}`, signal)
 }
 
 export function magnetForResult(r: SearchResult): string {
@@ -296,9 +333,29 @@ async function put<T>(path: string, body: unknown): Promise<T> {
   return res.json()
 }
 
+export function formatWhen(iso: string) {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  return d.toLocaleString()
+}
+
+export function formatSpeed(bytesPerSec?: number) {
+  return bytesPerSec ? `${formatBytes(bytesPerSec)}/s` : '0 B/s'
+}
+
+export function formatEta(secs?: number) {
+  if (secs === undefined || secs < 0) return '—'
+  if (secs < 60) return `${secs}s`
+  const m = Math.floor(secs / 60)
+  if (m < 60) return `${m}m ${secs % 60}s`
+  const h = Math.floor(m / 60)
+  if (h < 24) return `${h}h ${m % 60}m`
+  return `${Math.floor(h / 24)}d ${h % 24}h`
+}
+
 export function formatBytes(n: number) {
   if (!n) return '—'
-  const units = ['B', 'KB', 'MB', 'GB']
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
   let v = n
   let i = 0
   while (v >= 1024 && i < units.length - 1) {

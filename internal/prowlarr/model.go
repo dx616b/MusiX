@@ -42,9 +42,9 @@ type Torrent struct {
 	VideoFileIndex int      `json:"videoFileIndex,omitempty"` // Index of the main video file in multi-file torrents
 	// FilePaths lists each file path inside the torrent in index order (populated when a .torrent is fetched).
 	// Used when picking a primary file inside multi-file torrents.
-	FilePaths []string `json:"filePaths,omitempty"`
-	IndexerId      int      `json:"indexerId"`                // Prowlarr includes indexer ID
-	IndexerName    string   `json:"indexer"`                  // Prowlarr includes indexer name
+	FilePaths   []string `json:"filePaths,omitempty"`
+	IndexerId   int      `json:"indexerId"` // Prowlarr includes indexer ID
+	IndexerName string   `json:"indexer"`   // Prowlarr includes indexer name
 	// PublishDate is when the indexer listed the release (Prowlarr JSON: publishDate).
 	// Prefer this for scoring: it stays valid when results are loaded from cache later.
 	PublishDate time.Time `json:"publishDate,omitempty"`

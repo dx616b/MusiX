@@ -1,133 +1,238 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Link } from 'react-router-dom'
 import SearchQueryLink from '../components/SearchQueryLink'
-import { listDownloads, type Download } from '../api'
+import {
+  formatBytes,
+  formatEta,
+  formatSpeed,
+  formatWhen,
+  listDownloads,
+  pauseDownload,
+  removeDownload,
+  resumeDownload,
+  type Download,
+} from '../api'
+import { useUi } from '../ui/UiProvider'
 
-function formatWhen(iso: string) {
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return iso
-  return d.toLocaleString()
+type Bucket = 'active' | 'done' | 'problem'
+type Filter = 'all' | Bucket
+
+function bucketOf(d: Download): Bucket {
+  const s = d.status.toLowerCase()
+  if (s === 'error' || d.error) return 'problem'
+  if (d.percentDone >= 100 || s === 'complete' || s.includes('seed')) return 'done'
+  return 'active'
 }
 
-function statusBucket(status: string, percentDone: number): 'active' | 'done' | 'other' {
-  const s = status.toLowerCase()
-  if (percentDone >= 100 || s.includes('seed')) return 'done'
-  if (s.includes('error')) return 'other'
-  if (percentDone > 0 && percentDone < 100) return 'active'
-  if (s.includes('download') || s.includes('queue') || s.includes('check')) return 'active'
-  return 'other'
-}
+const FAST_MS = 2000
+const SLOW_MS = 10000
 
 export default function DownloadsPage() {
+  const { toast, confirm } = useUi()
   const [rows, setRows] = useState<Download[]>([])
   const [error, setError] = useState<string | null>(null)
-  const [loading, setLoading] = useState(false)
+  const [loaded, setLoaded] = useState(false)
   const [filterText, setFilterText] = useState('')
-  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'done'>('all')
+  const [filter, setFilter] = useState<Filter>('all')
+  const [busyId, setBusyId] = useState<number | null>(null)
+  const timer = useRef<number | undefined>(undefined)
 
   const refresh = useCallback(async () => {
-    setLoading(true)
     try {
       const data = await listDownloads()
       setRows(data.downloads ?? [])
       setError(null)
+      return data.downloads ?? []
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load downloads')
+      return null
     } finally {
-      setLoading(false)
+      setLoaded(true)
     }
   }, [])
 
   useEffect(() => {
-    refresh()
-    const t = setInterval(refresh, 5000)
-    return () => clearInterval(t)
+    let stopped = false
+    const tick = async () => {
+      if (stopped) return
+      let delay = SLOW_MS
+      if (!document.hidden) {
+        const list = await refresh()
+        if (list?.some((d) => bucketOf(d) === 'active' && d.status !== 'paused')) delay = FAST_MS
+      }
+      if (!stopped) timer.current = window.setTimeout(tick, delay)
+    }
+    void tick()
+    const onVisible = () => {
+      if (!document.hidden) {
+        window.clearTimeout(timer.current)
+        void tick()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      stopped = true
+      window.clearTimeout(timer.current)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
   }, [refresh])
 
-  const filtered = useMemo(() => {
+  const counts = useMemo(() => {
+    const c = { all: rows.length, active: 0, done: 0, problem: 0 }
+    for (const d of rows) c[bucketOf(d)]++
+    return c
+  }, [rows])
+
+  const groups = useMemo(() => {
     const text = filterText.trim().toLowerCase()
-    return rows.filter((d) => {
-      if (statusFilter !== 'all') {
-        const bucket = statusBucket(d.status, d.percentDone)
-        if (statusFilter === 'active' && bucket !== 'active') return false
-        if (statusFilter === 'done' && bucket !== 'done') return false
-      }
-      if (!text) return true
-      const hay = `${d.title} ${d.query ?? ''} ${d.indexer ?? ''} ${d.status}`.toLowerCase()
-      return hay.includes(text)
+    const match = (d: Download) =>
+      (filter === 'all' || bucketOf(d) === filter) &&
+      (!text || `${d.title} ${d.query ?? ''} ${d.indexer ?? ''}`.toLowerCase().includes(text))
+    const list = rows.filter(match)
+    return [
+      { key: 'problem' as const, label: 'Needs attention', items: list.filter((d) => bucketOf(d) === 'problem') },
+      { key: 'active' as const, label: 'In progress', items: list.filter((d) => bucketOf(d) === 'active') },
+      { key: 'done' as const, label: 'Finished', items: list.filter((d) => bucketOf(d) === 'done') },
+    ].filter((g) => g.items.length > 0)
+  }, [rows, filter, filterText])
+
+  async function act(d: Download, fn: () => Promise<unknown>, okMsg: string) {
+    setBusyId(d.id)
+    try {
+      await fn()
+      toast(okMsg, 'success')
+      await refresh()
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Action failed', 'error')
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  async function onRemove(d: Download) {
+    const ok = await confirm({
+      title: 'Remove download?',
+      message: `“${d.title}” will be removed from the queue. Downloaded files are kept.`,
+      confirmLabel: 'Remove',
+      danger: true,
     })
-  }, [rows, filterText, statusFilter])
+    if (ok) await act(d, () => removeDownload(d.id, false), 'Removed from queue')
+  }
+
+  const tabs: { id: Filter; label: string }[] = [
+    { id: 'all', label: 'All' },
+    { id: 'active', label: 'In progress' },
+    { id: 'done', label: 'Finished' },
+    { id: 'problem', label: 'Errors' },
+  ]
 
   return (
     <div className="page">
       <h1>Downloads</h1>
-      <p className="muted">
-        Queued in Transmission. List refreshes every 5 seconds.
-      </p>
 
       <div className="downloads-toolbar">
-        <label className="downloads-search">
-          <span className="muted">Search</span>
-          <input
-            type="search"
-            value={filterText}
-            onChange={(e) => setFilterText(e.target.value)}
-            placeholder="Title, query, indexer, status…"
-          />
-        </label>
-        <label className="downloads-status-filter">
-          <span className="muted">Show</span>
-          <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value as typeof statusFilter)}>
-            <option value="all">All</option>
-            <option value="active">In progress</option>
-            <option value="done">Finished</option>
-          </select>
-        </label>
-        <button type="button" className="btn-secondary" disabled={loading} onClick={() => void refresh()}>
-          {loading ? 'Refreshing…' : 'Refresh'}
-        </button>
+        <div className="tabs" role="tablist" aria-label="Download status">
+          {tabs.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              role="tab"
+              aria-selected={filter === t.id}
+              className={`tab${filter === t.id ? ' is-active' : ''}`}
+              onClick={() => setFilter(t.id)}
+            >
+              {t.label} <span className="tab-count">{counts[t.id]}</span>
+            </button>
+          ))}
+        </div>
+        <input
+          type="search"
+          className="downloads-filter"
+          value={filterText}
+          onChange={(e) => setFilterText(e.target.value)}
+          placeholder="Filter by title, search or indexer…"
+          aria-label="Filter downloads"
+        />
       </div>
 
-      {rows.length > 0 && (
-        <p className="muted filters-summary">
-          Showing {filtered.length} of {rows.length} downloads
+      {error && (
+        <p className="error" role="alert">
+          {error}
         </p>
       )}
 
-      {error && <p className="error">{error}</p>}
-      <ul className="list">
-        {filtered.map((d) => (
-          <li key={d.id} className="row download-row">
-            <div className="result-meta">
-              <strong>{d.title}</strong>
-              {d.query && (
-                <span className="muted">
-                  Search: <SearchQueryLink query={d.query} />
-                </span>
-              )}
-              <span className="muted">
-                {d.status} · {d.indexer || 'unknown indexer'} · updated {formatWhen(d.updatedAt)}
-              </span>
-              <div
-                className="progress-track"
-                role="progressbar"
-                aria-valuenow={Math.round(d.percentDone)}
-                aria-valuemin={0}
-                aria-valuemax={100}
-              >
-                <div
-                  className="progress-fill"
-                  style={{ width: `${Math.min(100, Math.max(0, d.percentDone))}%` }}
-                />
-              </div>
-              <span className="muted">{d.percentDone.toFixed(1)}%</span>
-            </div>
-          </li>
-        ))}
-      </ul>
-      {rows.length === 0 && !error && !loading && <p className="muted">No downloads yet. Queue one from Search.</p>}
-      {rows.length > 0 && filtered.length === 0 && !error && (
-        <p className="muted">No downloads match your filters.</p>
+      {groups.map((g) => (
+        <section key={g.key} className="download-group">
+          <h2 className="group-title">
+            {g.label} <span className="muted">({g.items.length})</span>
+          </h2>
+          <ul className="list">
+            {g.items.map((d) => {
+              const paused = d.status === 'paused'
+              const finished = bucketOf(d) === 'done'
+              return (
+                <li key={d.id} className="row download-row">
+                  <div className="result-meta">
+                    <strong>{d.title}</strong>
+                    {d.query && (
+                      <span className="muted">
+                        From search: <SearchQueryLink query={d.query} />
+                      </span>
+                    )}
+                    <div
+                      className={`progress-track${paused ? ' is-paused' : ''}${d.error ? ' is-error' : ''}`}
+                      role="progressbar"
+                      aria-label={`${d.title} progress`}
+                      aria-valuenow={Math.round(d.percentDone)}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                    >
+                      <div className="progress-fill" style={{ width: `${Math.min(100, Math.max(0, d.percentDone))}%` }} />
+                    </div>
+                    <span className="muted download-stats">
+                      {d.percentDone.toFixed(1)}%
+                      {d.sizeWhenDone ? ` of ${formatBytes(d.sizeWhenDone)}` : ''}
+                      {' · '}
+                      {paused ? 'Paused' : finished ? 'Complete' : `${formatSpeed(d.rateDownload)} · ETA ${formatEta(d.eta)}`}
+                      {d.peersConnected ? ` · ${d.peersConnected} peers` : ''}
+                      {d.indexer ? ` · ${d.indexer}` : ''}
+                    </span>
+                    {d.error && <span className="error">{d.error}</span>}
+                    {!d.live && !finished && (
+                      <span className="muted">Not reported by Transmission (removed or unreachable). Updated {formatWhen(d.updatedAt)}.</span>
+                    )}
+                  </div>
+                  <div className="row-actions">
+                    {d.live && !finished &&
+                      (paused ? (
+                        <button type="button" className="btn-secondary" disabled={busyId === d.id} onClick={() => void act(d, () => resumeDownload(d.id), 'Resumed')}>
+                          Resume
+                        </button>
+                      ) : (
+                        <button type="button" className="btn-secondary" disabled={busyId === d.id} onClick={() => void act(d, () => pauseDownload(d.id), 'Paused')}>
+                          Pause
+                        </button>
+                      ))}
+                    <button type="button" className="btn-secondary" disabled={busyId === d.id} onClick={() => void onRemove(d)}>
+                      Remove
+                    </button>
+                  </div>
+                </li>
+              )
+            })}
+          </ul>
+        </section>
+      ))}
+
+      {loaded && rows.length === 0 && !error && (
+        <div className="empty-state">
+          <strong>No downloads yet</strong>
+          <p className="muted">
+            Queue one from <Link to="/">Search</Link>. Progress appears here live.
+          </p>
+        </div>
       )}
+      {rows.length > 0 && groups.length === 0 && <p className="muted">No downloads match your filters.</p>}
     </div>
   )
 }

@@ -24,6 +24,14 @@ type Torrent struct {
 	PercentDone float64 `json:"percentDone"`
 	DownloadDir string  `json:"downloadDir"`
 	HashString  string  `json:"hashString"`
+
+	SizeWhenDone   int64  `json:"sizeWhenDone"`
+	RateDownload   int64  `json:"rateDownload"`
+	RateUpload     int64  `json:"rateUpload"`
+	ETA            int    `json:"eta"`
+	Error          int    `json:"error"`
+	ErrorString    string `json:"errorString"`
+	PeersConnected int    `json:"peersConnected"`
 }
 
 type rpcResponse struct {
@@ -90,7 +98,7 @@ func (c *Client) ListTorrents(ctx context.Context) ([]Torrent, error) {
 	resp, err := c.rpc(ctx, map[string]interface{}{
 		"method": "torrent-get",
 		"arguments": map[string]interface{}{
-			"fields": []string{"id", "name", "status", "percentDone", "downloadDir", "hashString"},
+			"fields": []string{"id", "name", "status", "percentDone", "downloadDir", "hashString", "sizeWhenDone", "rateDownload", "rateUpload", "eta", "error", "errorString", "peersConnected"},
 		},
 	})
 	if err != nil {
@@ -109,6 +117,37 @@ func (c *Client) ListTorrents(ctx context.Context) ([]Torrent, error) {
 		}
 	}
 	return out, nil
+}
+
+// Ping verifies connectivity and credentials via session-get and returns the Transmission version.
+func (c *Client) Ping(ctx context.Context) (string, error) {
+	resp, err := c.rpc(ctx, map[string]interface{}{"method": "session-get"})
+	if err != nil {
+		return "", err
+	}
+	v, _ := resp.Arguments["version"].(string)
+	return v, nil
+}
+
+func (c *Client) torrentAction(ctx context.Context, method string, id int, extra map[string]interface{}) error {
+	args := map[string]interface{}{"ids": []int{id}}
+	for k, v := range extra {
+		args[k] = v
+	}
+	_, err := c.rpc(ctx, map[string]interface{}{"method": method, "arguments": args})
+	return err
+}
+
+func (c *Client) Pause(ctx context.Context, id int) error {
+	return c.torrentAction(ctx, "torrent-stop", id, nil)
+}
+
+func (c *Client) Resume(ctx context.Context, id int) error {
+	return c.torrentAction(ctx, "torrent-start", id, nil)
+}
+
+func (c *Client) Remove(ctx context.Context, id int, deleteData bool) error {
+	return c.torrentAction(ctx, "torrent-remove", id, map[string]interface{}{"delete-local-data": deleteData})
 }
 
 func (c *Client) rpc(ctx context.Context, body map[string]interface{}) (*rpcResponse, error) {

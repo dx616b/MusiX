@@ -2,9 +2,12 @@ package search
 
 import (
 	"context"
+	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/dx616b/musicx/internal/jackett"
 	log "github.com/dx616b/musicx/internal/log"
@@ -15,18 +18,30 @@ import (
 type Service struct {
 	Prowlarr *prowlarr.Prowlarr
 	Jackett  *jackett.Jackett
+
+	cache resultCache
 }
 
 type Result struct {
-	Title       string  `json:"title"`
-	Size        uint    `json:"size"`
-	Seeders     uint    `json:"seeders"`
-	Peers       uint    `json:"peers"`
-	Indexer     string  `json:"indexer"`
-	MagnetURI   string  `json:"magnetUri,omitempty"`
-	InfoHash    string  `json:"infoHash,omitempty"`
-	DownloadURL string  `json:"downloadUrl,omitempty"`
-	GUID        string  `json:"guid,omitempty"`
+	Title       string `json:"title"`
+	Size        uint   `json:"size"`
+	Seeders     uint   `json:"seeders"`
+	Peers       uint   `json:"peers"`
+	Indexer     string `json:"indexer"`
+	MagnetURI   string `json:"magnetUri,omitempty"`
+	InfoHash    string `json:"infoHash,omitempty"`
+	DownloadURL string `json:"downloadUrl,omitempty"`
+	GUID        string `json:"guid,omitempty"`
+}
+
+// sourceTimeout bounds each upstream source so one slow indexer cannot stall the whole search.
+func sourceTimeout() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("SEARCH_SOURCE_TIMEOUT_SECONDS")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			return time.Duration(n) * time.Second
+		}
+	}
+	return 15 * time.Second
 }
 
 func (s *Service) Search(ctx context.Context, query string, musicOnly bool) ([]Result, error) {
@@ -35,17 +50,25 @@ func (s *Service) Search(ctx context.Context, query string, musicOnly bool) ([]R
 		return nil, nil
 	}
 
+	return s.cache.do(cacheKey(query, musicOnly), cacheTTL(), func() ([]Result, error) {
+		return s.search(ctx, query, musicOnly)
+	})
+}
+
+func (s *Service) search(ctx context.Context, query string, musicOnly bool) ([]Result, error) {
 	var (
-		mu      sync.Mutex
-		merged  []*prowlarr.Torrent
-		wg      sync.WaitGroup
+		mu     sync.Mutex
+		merged []*prowlarr.Torrent
+		wg     sync.WaitGroup
 	)
 
-	run := func(source string, fn func() ([]*prowlarr.Torrent, error)) {
+	run := func(source string, fn func(context.Context) ([]*prowlarr.Torrent, error)) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ts, err := fn()
+			sctx, cancel := context.WithTimeout(ctx, sourceTimeout())
+			defer cancel()
+			ts, err := fn(sctx)
 			if err != nil {
 				log.Warnf("search %s: %v", source, err)
 				return
@@ -61,12 +84,12 @@ func (s *Service) Search(ctx context.Context, query string, musicOnly bool) ([]R
 	}
 
 	if s.Prowlarr != nil {
-		run("prowlarr", func() ([]*prowlarr.Torrent, error) {
+		run("prowlarr", func(ctx context.Context) ([]*prowlarr.Torrent, error) {
 			return s.Prowlarr.SearchTorrentsAllIndexers(ctx, query, musicOnly)
 		})
 	}
 	if s.Jackett != nil {
-		run("jackett", func() ([]*prowlarr.Torrent, error) {
+		run("jackett", func(ctx context.Context) ([]*prowlarr.Torrent, error) {
 			return s.Jackett.SearchTorrentsAllIndexers(ctx, query, musicOnly)
 		})
 	}

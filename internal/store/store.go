@@ -56,7 +56,7 @@ func Open(path string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("create database directory %s: %w", dir, err)
 	}
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)")
 	if err != nil {
 		return nil, fmt.Errorf("open database %s: %w", path, err)
 	}
@@ -102,6 +102,7 @@ CREATE INDEX IF NOT EXISTS idx_searches_searched_at ON searches(searched_at DESC
 		return err
 	}
 	_, _ = s.db.Exec(`ALTER TABLE searches ADD COLUMN results_json TEXT NOT NULL DEFAULT '[]'`)
+	_, _ = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_downloads_transmission_id ON downloads(transmission_id)`)
 	return nil
 }
 
@@ -172,8 +173,12 @@ func (s *Store) ListSearches(limit int, includeResults bool) ([]Search, error) {
 	if limit <= 0 {
 		limit = 50
 	}
+	selectResults := "'[]'"
+	if includeResults {
+		selectResults = "results_json"
+	}
 	rows, err := s.db.Query(`
-SELECT query, result_count, results_json, searched_at
+SELECT query, result_count, `+selectResults+`, searched_at
 FROM searches ORDER BY searched_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
@@ -271,6 +276,15 @@ FROM downloads ORDER BY id DESC LIMIT ?`, limit)
 		out = append(out, *d)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) DeleteDownload(id int64) (bool, error) {
+	res, err := s.db.Exec(`DELETE FROM downloads WHERE id = ?`, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 func (s *Store) UpdateProgress(id int64, percent float64, status string) error {

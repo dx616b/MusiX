@@ -1,269 +1,198 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
-import TorrentPreviewPanel from '../components/TorrentPreviewPanel'
+import ResultList from '../components/ResultList'
 import {
   clearAllStoredSearches,
   deleteStoredSearch,
-  formatBytes,
+  formatWhen,
   getStoredSearch,
+  isAbortError,
   listSearches,
-  magnetForResult,
   normalizeSearchQuery,
-  queueDownload,
   type SearchHistory,
-  type SearchResult,
 } from '../api'
-
-function formatWhen(iso: string) {
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return iso
-  return d.toLocaleString()
-}
+import { useUi } from '../ui/UiProvider'
 
 export default function SearchesPage() {
-  const [searchParams] = useSearchParams()
+  const { toast, confirm } = useUi()
+  const [searchParams, setSearchParams] = useSearchParams()
   const navigate = useNavigate()
-  const cachedResultsRef = useRef<HTMLElement>(null)
   const [rows, setRows] = useState<SearchHistory[]>([])
+  const [loadedList, setLoadedList] = useState(false)
   const [selected, setSelected] = useState<SearchHistory | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const [loading, setLoading] = useState<string | null>(null)
-  const [queueing, setQueueing] = useState<string | null>(null)
-  const [preview, setPreview] = useState<SearchResult | null>(null)
-  const [removing, setRemoving] = useState<string | null>(null)
-  const [clearing, setClearing] = useState(false)
-  const [historyLoaded, setHistoryLoaded] = useState(false)
+  const [loadingDetail, setLoadingDetail] = useState(false)
+  const [filter, setFilter] = useState('')
+
+  const qFromUrl = searchParams.get('q')?.trim() ?? ''
 
   const refresh = useCallback(async () => {
     try {
       const data = await listSearches(100)
       setRows(data.searches ?? [])
-      setError(null)
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load searches')
+      toast(err instanceof Error ? err.message : 'Failed to load history', 'error')
     } finally {
-      setHistoryLoaded(true)
+      setLoadedList(true)
     }
-  }, [])
+  }, [toast])
 
   useEffect(() => {
-    refresh()
+    void refresh()
   }, [refresh])
 
-  const scrollToCachedResults = useCallback(() => {
-    requestAnimationFrame(() => {
-      cachedResultsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-    })
-  }, [])
-
-  const openCached = useCallback(
-    async (query: string, options?: { redirectIfMissing?: boolean; scroll?: boolean }) => {
-      const trimmed = query.trim()
-      if (!trimmed) return
-      setLoading(trimmed)
-      setError(null)
-      try {
-        const row = await getStoredSearch(trimmed)
-        setSelected(row)
-        if (options?.scroll) scrollToCachedResults()
-      } catch (err) {
-        const match = rows.find(
-          (r) => normalizeSearchQuery(r.query) === normalizeSearchQuery(trimmed),
-        )
-        if (match && match.query !== trimmed) {
-          try {
-            const row = await getStoredSearch(match.query)
-            setSelected(row)
-            navigate(`/searches?q=${encodeURIComponent(match.query)}`, { replace: true })
-            if (options?.scroll) scrollToCachedResults()
-            return
-          } catch {
-            /* try redirect below */
-          }
-        }
-        if (options?.redirectIfMissing) {
-          navigate(`/?q=${encodeURIComponent(trimmed)}`)
-          return
-        }
-        setError(err instanceof Error ? err.message : 'Failed to load saved results')
-      } finally {
-        setLoading(null)
-      }
-    },
-    [navigate, rows, scrollToCachedResults],
-  )
-
-  const qFromUrl = searchParams.get('q')?.trim() ?? ''
-
   useEffect(() => {
-    if (!qFromUrl || !historyLoaded) return
-    void openCached(qFromUrl, { redirectIfMissing: true, scroll: true })
-  }, [qFromUrl, historyLoaded, openCached])
+    if (!qFromUrl || !loadedList) {
+      if (!qFromUrl) setSelected(null)
+      return
+    }
+    const ctrl = new AbortController()
+    setLoadingDetail(true)
+    const match = rows.find((r) => normalizeSearchQuery(r.query) === normalizeSearchQuery(qFromUrl))
+    getStoredSearch(match?.query ?? qFromUrl, ctrl.signal)
+      .then((row) => setSelected(row))
+      .catch((err) => {
+        if (isAbortError(err)) return
+        navigate(`/?q=${encodeURIComponent(qFromUrl)}`, { replace: true })
+      })
+      .finally(() => {
+        if (!ctrl.signal.aborted) setLoadingDetail(false)
+      })
+    return () => ctrl.abort()
+    // rows intentionally excluded: only re-open when the URL query changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [qFromUrl, loadedList])
+
+  const visible = useMemo(() => {
+    const t = filter.trim().toLowerCase()
+    return t ? rows.filter((r) => r.query.toLowerCase().includes(t)) : rows
+  }, [rows, filter])
 
   async function removeOne(query: string) {
-    setRemoving(query)
-    setError(null)
+    const ok = await confirm({
+      title: 'Remove saved search?',
+      message: `“${query}” and its saved results will be deleted.`,
+      confirmLabel: 'Remove',
+      danger: true,
+    })
+    if (!ok) return
     try {
       await deleteStoredSearch(query)
-      if (selected?.query === query) setSelected(null)
+      if (selected && normalizeSearchQuery(selected.query) === normalizeSearchQuery(query)) {
+        setSelected(null)
+        setSearchParams({})
+      }
+      toast('Search removed', 'success')
       await refresh()
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to remove search')
-    } finally {
-      setRemoving(null)
+      toast(err instanceof Error ? err.message : 'Failed to remove search', 'error')
     }
   }
 
   async function clearAll() {
-    if (!window.confirm('Remove all saved searches and cached results?')) return
-    setClearing(true)
-    setError(null)
+    const ok = await confirm({
+      title: 'Clear all history?',
+      message: 'All saved searches and cached results will be deleted.',
+      confirmLabel: 'Clear all',
+      danger: true,
+    })
+    if (!ok) return
     try {
       await clearAllStoredSearches()
       setSelected(null)
+      setSearchParams({})
+      toast('History cleared', 'success')
       await refresh()
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to clear history')
-    } finally {
-      setClearing(false)
+      toast(err instanceof Error ? err.message : 'Failed to clear history', 'error')
     }
   }
 
-  async function onDownload(r: SearchResult) {
-    if (!selected) return
-    const magnet = magnetForResult(r)
-    if (!magnet) {
-      setError('No magnet, info hash, or download URL for this release')
-      return
-    }
-    setQueueing(r.title)
-    setError(null)
-    try {
-      await queueDownload({
-        query: selected.query,
-        title: r.title,
-        magnet,
-        infoHash: r.infoHash,
-        indexer: r.indexer,
-      })
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Download failed')
-    } finally {
-      setQueueing(null)
-    }
-  }
+  const isSelected = (q: string) => !!selected && normalizeSearchQuery(selected.query) === normalizeSearchQuery(q)
 
   return (
     <div className="page">
-      <h1>Search history</h1>
-      <p className="muted">Saved queries and results. Download directly or run a fresh search.</p>
-      {rows.length > 0 && (
-        <p>
-          <button
-            type="button"
-            className="btn-link danger"
-            disabled={clearing}
-            onClick={() => void clearAll()}
-          >
-            {clearing ? 'Clearing…' : 'Clear all'}
+      <div className="page-head">
+        <h1>History</h1>
+        {rows.length > 0 && (
+          <button type="button" className="btn-link danger" onClick={() => void clearAll()}>
+            Clear all
           </button>
-        </p>
-      )}
-      {qFromUrl && loading === qFromUrl && (
-        <p className="muted">Opening saved results for &ldquo;{qFromUrl}&rdquo;…</p>
-      )}
-      {error && <p className="error">{error}</p>}
-      <ul className="list">
-        {rows.map((s) => (
-          <li key={`${s.query}-${s.searchedAt}`} className="row history-row">
-            <div className="result-meta">
-              <button type="button" className="text-btn query-link" onClick={() => openCached(s.query)}>
-                {s.query}
-              </button>
-              <span className="muted">
-                {s.resultCount} results · {formatWhen(s.searchedAt)}
-              </span>
-            </div>
-            <div className="history-actions">
-              <button
-                type="button"
-                className="btn-link"
-                disabled={loading === s.query}
-                onClick={() => openCached(s.query)}
-              >
-                {loading === s.query ? 'Loading…' : 'Show'}
-              </button>
-              <Link className="btn-link" to={`/?q=${encodeURIComponent(s.query)}`}>
-                Search fresh
-              </Link>
-              <button
-                type="button"
-                className="text-btn danger"
-                disabled={removing === s.query}
-                onClick={() => void removeOne(s.query)}
-              >
-                {removing === s.query ? 'Removing…' : 'Remove'}
-              </button>
-            </div>
-          </li>
-        ))}
-      </ul>
-      {rows.length === 0 && !error && <p className="muted">No searches yet.</p>}
+        )}
+      </div>
 
-      {selected && (
-        <section ref={cachedResultsRef} className="card cached-results">
-          <div className="cached-results-header">
-            <h2>{selected.query}</h2>
-            <span className="muted">
-              {selected.resultCount} saved · {formatWhen(selected.searchedAt)}
-            </span>
-            <Link className="btn-link" to={`/?q=${encodeURIComponent(selected.query)}`}>
-              Search fresh
-            </Link>
-            <button
-              type="button"
-              className="text-btn danger"
-              disabled={removing === selected.query}
-              onClick={() => void removeOne(selected.query)}
-            >
-              {removing === selected.query ? 'Removing…' : 'Remove from history'}
-            </button>
-          </div>
-          <ul className="list">
-            {(selected.results ?? []).map((r) => (
-              <li key={`${r.infoHash || r.title}-${r.indexer}`} className="row result-row">
-                <div className="result-meta">
-                  <strong>{r.title}</strong>
-                  <span className="muted">
-                    {r.indexer} · {formatBytes(r.size)} · {r.seeders} seeders
-                  </span>
-                </div>
-                <div className="row-actions">
-                  <button type="button" className="btn-secondary" onClick={() => setPreview(r)}>
-                    Preview
+      {loadedList && rows.length === 0 && (
+        <div className="empty-state">
+          <strong>No searches yet</strong>
+          <p className="muted">
+            Your searches show up here with their results, so you can come back without searching again.{' '}
+            <Link to="/">Start a search</Link>
+          </p>
+        </div>
+      )}
+
+      {rows.length > 0 && (
+        <div className="split">
+          <aside className="split-list">
+            <input
+              type="search"
+              className="split-filter"
+              placeholder="Filter history…"
+              aria-label="Filter history"
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+            />
+            <ul className="list">
+              {visible.map((s) => (
+                <li key={s.query} className={`history-item${isSelected(s.query) ? ' is-selected' : ''}`}>
+                  <button
+                    type="button"
+                    className="history-item-main"
+                    onClick={() => setSearchParams({ q: s.query })}
+                    aria-current={isSelected(s.query)}
+                  >
+                    <strong>{s.query}</strong>
+                    <span className="muted">
+                      {s.resultCount} results · {formatWhen(s.searchedAt)}
+                    </span>
                   </button>
                   <button
                     type="button"
-                    disabled={queueing === r.title}
-                    onClick={() => onDownload(r)}
+                    className="icon-btn"
+                    aria-label={`Remove ${s.query}`}
+                    title="Remove"
+                    onClick={() => void removeOne(s.query)}
                   >
-                    {queueing === r.title ? 'Adding…' : 'Download'}
+                    ✕
                   </button>
+                </li>
+              ))}
+            </ul>
+            {visible.length === 0 && <p className="muted">No matching searches.</p>}
+          </aside>
+
+          <section className="split-detail">
+            {loadingDetail && <p className="muted">Loading saved results…</p>}
+            {!selected && !loadingDetail && <p className="muted">Select a search to see its saved results.</p>}
+            {selected && !loadingDetail && (
+              <>
+                <div className="cached-results-header">
+                  <h2>{selected.query}</h2>
+                  <span className="muted">
+                    {selected.resultCount} saved · {formatWhen(selected.searchedAt)}
+                  </span>
+                  <Link className="btn-link" to={`/?q=${encodeURIComponent(selected.query)}`}>
+                    Search again
+                  </Link>
                 </div>
-              </li>
-            ))}
-          </ul>
-          {(selected.results?.length ?? 0) === 0 && (
-            <p className="muted">No results were stored for this query. Use Search fresh.</p>
-          )}
-        </section>
-      )}
-      {preview && (
-        <TorrentPreviewPanel
-          result={preview}
-          query={selected?.query}
-          onClose={() => setPreview(null)}
-        />
+                {(selected.results?.length ?? 0) === 0 ? (
+                  <p className="muted">No results were stored for this query. Use “Search again”.</p>
+                ) : (
+                  <ResultList results={selected.results ?? []} query={selected.query} />
+                )}
+              </>
+            )}
+          </section>
+        </div>
       )}
     </div>
   )

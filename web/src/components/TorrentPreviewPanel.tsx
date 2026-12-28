@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import {
   ApiError,
   formatBytes,
+  isAbortError,
   PREVIEW_METADATA_TIMEOUT_SECS,
   previewTorrent,
   releaseTorrentSession,
@@ -71,6 +72,7 @@ export default function TorrentPreviewPanel({ result, query, onClose }: Props) {
   const [timedOut, setTimedOut] = useState(false)
 
   useEffect(() => {
+    const ctrl = new AbortController()
     let cancelled = false
     setLoading(true)
     setError(null)
@@ -80,11 +82,12 @@ export default function TorrentPreviewPanel({ result, query, onClose }: Props) {
       infoHash: result.infoHash,
       downloadUrl: result.downloadUrl,
       title: result.title,
-    })
+    }, ctrl.signal)
       .then((data) => {
         if (!cancelled) setPreview(data)
       })
       .catch((err) => {
+        if (isAbortError(err)) return
         if (!cancelled) {
           if (err instanceof ApiError && err.isTimeout) {
             const secs = err.timeoutSecs ?? PREVIEW_METADATA_TIMEOUT_SECS
@@ -101,6 +104,7 @@ export default function TorrentPreviewPanel({ result, query, onClose }: Props) {
       })
     return () => {
       cancelled = true
+      ctrl.abort()
     }
   }, [result])
 
