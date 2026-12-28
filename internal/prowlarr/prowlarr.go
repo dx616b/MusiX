@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	log "github.com/dx616b/musicx/internal/log"
@@ -57,6 +58,10 @@ type Prowlarr struct {
 	apiURL          string
 	apiKey          string
 	musicCategories []string
+
+	idxMu      sync.Mutex
+	idxList    []*Indexer
+	idxFetched time.Time
 }
 
 func normalizeCategories(categories []string) []string {
@@ -793,6 +798,11 @@ func findVideoFileIndex(files []File) int {
 // SearchTorrentsAllIndexers searches across enabled indexers.
 // When musicOnly is true, configured music categories (or type=music) are used.
 func (j *Prowlarr) SearchTorrentsAllIndexers(ctx context.Context, name string, musicOnly bool) ([]*Torrent, error) {
+	return j.searchPerIndexer(ctx, name, musicOnly)
+}
+
+// searchAggregate is the single-request search across every enabled indexer.
+func (j *Prowlarr) searchAggregate(ctx context.Context, name string, musicOnly bool) ([]*Torrent, error) {
 	if musicOnly {
 		log.Infof("Prowlarr: Starting music search for '%s' across all indexers", name)
 	} else {

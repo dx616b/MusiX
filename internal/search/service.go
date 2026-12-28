@@ -2,6 +2,7 @@ package search
 
 import (
 	"context"
+	"errors"
 	"os"
 	"sort"
 	"strconv"
@@ -34,14 +35,15 @@ type Result struct {
 	GUID        string `json:"guid,omitempty"`
 }
 
-// sourceTimeout bounds each upstream source so one slow indexer cannot stall the whole search.
+// sourceTimeout is a safety net per upstream source. Per-indexer timeouts and early return
+// (see fanout) normally finish a search well before this.
 func sourceTimeout() time.Duration {
 	if raw := strings.TrimSpace(os.Getenv("SEARCH_SOURCE_TIMEOUT_SECONDS")); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
 			return time.Duration(n) * time.Second
 		}
 	}
-	return 15 * time.Second
+	return 45 * time.Second
 }
 
 func (s *Service) Search(ctx context.Context, query string, musicOnly bool) ([]Result, error) {
@@ -50,16 +52,17 @@ func (s *Service) Search(ctx context.Context, query string, musicOnly bool) ([]R
 		return nil, nil
 	}
 
-	return s.cache.do(cacheKey(query, musicOnly), cacheTTL(), func() ([]Result, error) {
+	return s.cache.do(cacheKey(query, musicOnly), cacheTTL(), func() ([]Result, bool, error) {
 		return s.search(ctx, query, musicOnly)
 	})
 }
 
-func (s *Service) search(ctx context.Context, query string, musicOnly bool) ([]Result, error) {
+func (s *Service) search(ctx context.Context, query string, musicOnly bool) ([]Result, bool, error) {
 	var (
-		mu     sync.Mutex
-		merged []*prowlarr.Torrent
-		wg     sync.WaitGroup
+		mu      sync.Mutex
+		partial bool
+		merged  []*prowlarr.Torrent
+		wg      sync.WaitGroup
 	)
 
 	run := func(source string, fn func(context.Context) ([]*prowlarr.Torrent, error)) {
@@ -68,13 +71,23 @@ func (s *Service) search(ctx context.Context, query string, musicOnly bool) ([]R
 			defer wg.Done()
 			sctx, cancel := context.WithTimeout(ctx, sourceTimeout())
 			defer cancel()
+			started := time.Now()
 			ts, err := fn(sctx)
-			if err != nil {
-				log.Warnf("search %s: %v", source, err)
+			var pe *prowlarr.PartialError
+			switch {
+			case errors.As(err, &pe):
+				mu.Lock()
+				partial = true
+				mu.Unlock()
+			case err != nil:
+				log.Warnf("search %s failed after %v: %v", source, time.Since(started).Round(time.Millisecond), err)
+				mu.Lock()
+				partial = true
+				mu.Unlock()
 				return
 			}
+			log.Debugf("search %s: %d results in %v", source, len(ts), time.Since(started).Round(time.Millisecond))
 			if len(ts) == 0 {
-				log.Debugf("search %s: no results", source)
 				return
 			}
 			mu.Lock()
@@ -132,5 +145,5 @@ func (s *Service) search(ctx context.Context, query string, musicOnly bool) ([]R
 			GUID:        t.Guid,
 		})
 	}
-	return out, nil
+	return out, !partial, nil
 }

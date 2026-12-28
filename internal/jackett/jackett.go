@@ -40,6 +40,10 @@ type Jackett struct {
 	idxMapMu      sync.Mutex
 	idxMapLoaded  bool
 	idxDisplayMap map[string]string // lowercased id or name -> canonical display title
+
+	listMu      sync.Mutex
+	listCache   []IndexerSummary
+	listFetched time.Time
 }
 
 func normalizeBaseURL(s string) string {
@@ -506,6 +510,16 @@ func (j *Jackett) SearchMusicTorrentsAllIndexers(ctx context.Context, q string) 
 
 // SearchTorrentsAllIndexers searches all categories when musicOnly is false.
 func (j *Jackett) SearchTorrentsAllIndexers(ctx context.Context, q string, musicOnly bool) ([]*prowlarr.Torrent, error) {
+	ts, err := j.searchPerIndexer(ctx, q, musicOnly)
+	var partial *prowlarr.PartialError
+	if err == nil || errors.As(err, &partial) || !errors.Is(err, errIndexerListUnavailable) {
+		return ts, err
+	}
+	log.Warnf("Jackett: per-indexer search unavailable, using aggregate search: %v", err)
+	return j.searchAggregate(ctx, q, musicOnly)
+}
+
+func (j *Jackett) searchAggregate(ctx context.Context, q string, musicOnly bool) ([]*prowlarr.Torrent, error) {
 	if musicOnly {
 		return j.SearchMusicTorrentsAllIndexers(ctx, q)
 	}

@@ -83,9 +83,11 @@ func (c *resultCache) put(key string, results []Result, ttl time.Duration) {
 }
 
 // do returns cached results, joins an identical in-flight call, or runs fn.
-func (c *resultCache) do(key string, ttl time.Duration, fn func() ([]Result, error)) ([]Result, error) {
+// fn reports whether its results are complete; incomplete (partial) results are not cached.
+func (c *resultCache) do(key string, ttl time.Duration, fn func() ([]Result, bool, error)) ([]Result, error) {
 	if ttl <= 0 {
-		return fn()
+		res, _, err := fn()
+		return res, err
 	}
 	if res, ok := c.get(key); ok {
 		return res, nil
@@ -104,8 +106,9 @@ func (c *resultCache) do(key string, ttl time.Duration, fn func() ([]Result, err
 	c.inflight[key] = call
 	c.mu.Unlock()
 
-	call.results, call.err = fn()
-	if call.err == nil && len(call.results) > 0 {
+	var complete bool
+	call.results, complete, call.err = fn()
+	if call.err == nil && complete && len(call.results) > 0 {
 		c.put(key, call.results, ttl)
 	}
 
